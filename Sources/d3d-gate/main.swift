@@ -240,19 +240,20 @@ case "pipeline":
     if arg("coarse", "") != "" {
         coarse = try loadCoarse(URL(fileURLWithPath: arg("coarse", "")))
     } else {
-        let gp = golden("s512_patches")
+        let gp = golden("s\(arg("start-stage", "512"))_patches")
         coarse = TriangleMesh(vertices: gp["vertices"]!.asArray(Float.self), faces: gp["faces"]!.asType(.int32).asArray(Int32.self))
     }
     var opts = Direct3DV3Options()
+    opts.startStage = Int(arg("start-stage", "512"))!
     opts.resolution = Int(arg("resolution", "1024"))!
     opts.dtype = dtype
     opts.seed = UInt64(arg("seed", "2026"))!
     opts.targetFaces = arg("target-faces", "4000000") == "0" ? nil : Int(arg("target-faces", "4000000"))!
     let replay = arg("noise", "golden") == "golden"
     if replay {
-        for st in [512, 1024] where st <= opts.resolution {
+        for st in Direct3DV3Pipeline.resolutions where st <= opts.resolution && st >= opts.startStage {
             opts.noise[st] = golden("s\(st)_noise")["noise"]!
-            if st > 512 {
+            if st > opts.startStage {
                 let gp = golden("s\(st)_patches")
                 opts.stageInputs[st] = TriangleMesh(vertices: gp["vertices"]!.asArray(Float.self), faces: gp["faces"]!.asType(.int32).asArray(Int32.self))
             }

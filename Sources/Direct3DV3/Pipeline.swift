@@ -19,6 +19,9 @@ public struct Direct3DV3Options {
     public var dtype: DType = .bfloat16
     /// Upstream export_mesh: reduce the final mesh to this many faces with the pyfqmr port (nil: keep it whole).
     public var targetFaces: Int? = 4_000_000
+    /// First stage to run; `coarse` is that stage's input. 512 is upstream's cascade. A golden replay of a single
+    /// late stage starts there with the oracle's own input mesh.
+    public var startStage = 512
     /// Per-stage coarse mesh overriding the previous stage's output (golden replays feed each stage the oracle's input,
     /// so its noise lines up with the token count).
     public var stageInputs: [Int: TriangleMesh] = [:]
@@ -52,7 +55,7 @@ public final class Direct3DV3Pipeline {
                                              dtype: options.dtype)
         }
         var mesh = coarse
-        for stage in Self.resolutions where stage <= options.resolution {
+        for stage in Self.resolutions where stage <= options.resolution && stage >= options.startStage {
             if let given = options.stageInputs[stage] { mesh = given }
             mesh = try generateStage(mesh, pixels: pixels, stage: stage, options: options, progress: progress)
             options.onStage?(stage, mesh)
