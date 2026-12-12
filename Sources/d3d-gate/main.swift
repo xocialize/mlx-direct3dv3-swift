@@ -49,6 +49,7 @@ func golden(_ name: String) -> [String: MLXArray] {
 
 struct Report { var worst = 1.0; var lines: [String] = [] }
 var report = Report()
+var gated = true
 
 /// Cosine and relative L2 over all elements, in fp32. Non-finite golden elements (fp16 overflow) are left out.
 func compare(_ name: String, _ ours: MLXArray, _ ref: MLXArray, gate: Double = 0.99) {
@@ -253,6 +254,7 @@ case "pipeline":
         }
     }
     let compareTo = arg("compare", replay ? "golden" : "none")
+    gated = compareTo == "golden"
     opts.onStage = { st, mesh in
         guard compareTo == "golden" else { return }
         let g = golden("s\(st)_mc_out")
@@ -273,8 +275,11 @@ case "pipeline":
     // A different sample (seeded noise) of the same input: agreement with upstream's exported GLB is loose by nature.
     if arg("compare-glb", "") != "" {
         let ref = try loadCoarse(URL(fileURLWithPath: arg("compare-glb", "")))
+        gated = true
         for tau in [Float(0.005), 0.01] {
             let m = meshAgreement(mesh, ref, tau: tau)
+            // Gate: a different sample of the same input still lands within 1% of the voxel-scale surface.
+            if tau == 0.01 { report.worst = min(report.worst, m.fscore >= 0.99 ? 1 : m.fscore) }
             log(String(format: "vs %@ tau %.3f: precision %.4f recall %.4f F %.4f chamfer %.2e", (arg("compare-glb", "") as NSString).lastPathComponent,
                        tau, m.precision, m.recall, m.fscore, m.chamfer))
         }
@@ -284,6 +289,10 @@ default:
     log("unknown mode \(mode)"); exit(2)
 }
 
+if mode == "pipeline" && !gated {
+    log("no gate: pass --noise golden or --compare-glb for a comparison; the run itself is not evidence")
+    report.lines.append("no gate")
+}
 let peak = Double(D3DMemory.peakFootprintBytes()) / 1_073_741_824
 log(String(format: "%@ mode %@: worst cos %.7f, %.1f s, peak footprint %.1f GB, MLX peak %.1f GB",
            report.worst >= 0.99 ? "PASS" : "FAIL", mode, report.worst, Date().timeIntervalSince(t0), peak,
