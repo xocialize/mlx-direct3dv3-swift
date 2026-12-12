@@ -15,7 +15,8 @@ public struct Direct3DV3Options {
     public var seed: UInt64 = 2026
     /// Per-stage injected noise ([steps + 1, N, 512]); used for golden replays. Missing stages use `seed`.
     public var noise: [Int: MLXArray] = [:]
-    public var dtype: DType = .float32
+    /// bf16 is upstream's path (CUDA autocast) and gated (AB-R-1275); fp32 is about 1.7x slower per forward.
+    public var dtype: DType = .bfloat16
     /// Upstream export_mesh: reduce the final mesh to this many faces with the pyfqmr port (nil: keep it whole).
     public var targetFaces: Int? = 4_000_000
     /// Per-stage coarse mesh overriding the previous stage's output (golden replays feed each stage the oracle's input,

@@ -1,4 +1,7 @@
-"""Compare the Swift pyfqmr port with pyfqmr itself on the same mesh and settings as upstream's export_mesh.
+"""Compare the Swift pyfqmr port with the installed pyfqmr wheel on the same mesh and settings as export_mesh.
+
+The arm64 wheel is compiled with FMA contraction, so counts match but faces differ in the order of 1 in 3 rows; the
+bit-exact reference is Simplify.h built with -ffp-contract=off (Tools/simplify_harness.cpp).
 
     python check_simplify.py <source.npz with vertices/faces> <swift_output.glb> <target_faces>
 """
