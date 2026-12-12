@@ -215,6 +215,54 @@ case "mesh":
         for (a, b) in zip(o, r).dropFirst(max(0, firstDiff)).prefix(6) { log("  ours \(a)  golden \(b)") }
     }
 
+case "image":
+    // prepare_image on the RGBA the oracle fed in, then the encoder's antialiased bicubic resize from golden pixels.
+    let rgba = try loadRGBA(URL(fileURLWithPath: arg("image", "")))
+    let pixels = prepareImage(rgba)
+    let gpix = golden("pixels")["pixels"]!
+    compare("pixels", pixels, gpix, gate: 0.9999)
+    let exact = (abs(pixels - gpix) .> Float(0.5 / 255)).sum().item(Int.self)
+    log("pixels off by >= 1/255: \(exact) of \(pixels.size)")
+    for size in [512, 1024] {
+        compare("dino\(size)_input (golden pixels)", encoderInput(gpix, size: size), golden("dino\(size)_input")["pixels"]!, gate: 0.9999)
+        compare("dino\(size)_input (our pixels)", encoderInput(pixels, size: size), golden("dino\(size)_input")["pixels"]!, gate: 0.9999)
+    }
+
+case "pipeline":
+    // End to end: RGBA + coarse mesh -> mesh, compared per stage with the golden meshes. --noise golden replays the
+    // oracle's draws (same trajectory up to numerics); --noise seed uses MLX's RNG (a different sample).
+    let rgba = try loadRGBA(URL(fileURLWithPath: arg("image", "")))
+    let coarse: TriangleMesh
+    if arg("coarse", "") != "" {
+        coarse = try loadCoarse(URL(fileURLWithPath: arg("coarse", "")))
+    } else {
+        let gp = golden("s512_patches")
+        coarse = TriangleMesh(vertices: gp["vertices"]!.asArray(Float.self), faces: gp["faces"]!.asType(.int32).asArray(Int32.self))
+    }
+    var opts = Direct3DV3Options()
+    opts.resolution = Int(arg("resolution", "1024"))!
+    opts.dtype = dtype
+    let replay = arg("noise", "golden") == "golden"
+    if replay { for st in [512, 1024] where st <= opts.resolution { opts.noise[st] = golden("s\(st)_noise")["noise"]! } }
+    let compareTo = arg("compare", replay ? "golden" : "none")
+    opts.onStage = { st, mesh in
+        guard compareTo == "golden" else { return }
+        let g = golden("s\(st)_mc_out")
+        let ref = TriangleMesh(vertices: g["vertices"]!.asArray(Float.self), faces: g["faces"]!.asType(.int32).asArray(Int32.self))
+        for tau in [Float(1) / Float(st), 0.005] {
+            let m = meshAgreement(mesh, ref, tau: tau)
+            let line = String(format: "%@ s%d mesh tau %.4f: precision %.4f recall %.4f F %.4f chamfer %.2e (ours %d v, golden %d v)",
+                              m.fscore >= 0.95 ? "PASS" : "FAIL", st, tau, m.precision, m.recall, m.fscore, m.chamfer,
+                              mesh.vertexCount, ref.vertexCount)
+            log(line); report.lines.append(line)
+            if tau == 0.005 { report.worst = min(report.worst, m.fscore >= 0.95 ? 1 : m.fscore) }
+        }
+    }
+    let pipe = Direct3DV3Pipeline(weightsDir: weightsDir, dinoDir: dinoDir)
+    let mesh = try pipe(image: rgba, coarse: coarse, options: opts, progress: { st, msg in log("[\(st)] \(msg)") })
+    let outPath = arg("out", "")
+    if outPath != "" { try writeGLB(mesh, to: URL(fileURLWithPath: outPath)); log("wrote \(outPath)") }
+
 default:
     log("unknown mode \(mode)"); exit(2)
 }

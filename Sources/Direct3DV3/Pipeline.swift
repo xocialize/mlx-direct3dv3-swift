@@ -1,0 +1,83 @@
+// Port of upstream direct3d/pipeline.py (Direct3DV3Pipeline.__call__ and _generate_stage), for an RGBA cutout and a
+// coarse mesh already in Direct3D-V3's frame (TRELLIS.2 output as it comes; see PLAN.md trap 9). Stages run 512, then
+// 1024, then 1536, up to `resolution`; each voxelizes the previous stage's mesh, encodes the image at the stage's
+// image_size, samples the sparse SDF and extracts the mesh. One denoiser is resident at a time.
+
+import Foundation
+import MLX
+
+public struct Direct3DV3Options {
+    public var resolution = 1024
+    public var steps: [Int: Int] = [:]                 // per-stage override of sampling.steps
+    public var guidanceScale: [Int: Float] = [:]
+    public var maxTokens = 180_000
+    public var mcThreshold: Float?                     // nil: the stage config's
+    public var seed: UInt64 = 2026
+    /// Per-stage injected noise ([steps + 1, N, 512]); used for golden replays. Missing stages use `seed`.
+    public var noise: [Int: MLXArray] = [:]
+    public var dtype: DType = .float32
+    /// Called with each stage's mesh (after hole filling), for gates and previews.
+    public var onStage: ((Int, TriangleMesh) -> Void)?
+    public init() {}
+}
+
+public final class Direct3DV3Pipeline {
+    public static let resolutions = [512, 1024, 1536]
+    let weightsDir: URL
+    let dinoDir: URL
+    var encoder: DINOv3FeatureExtractor?
+
+    /// weightsDir: the Direct3D-V3-1.1 snapshot (shape_transformers_<res>/{config.json, model.safetensors}).
+    /// dinoDir: the facebook/dinov3-vith16plus-pretrain-lvd1689m snapshot.
+    public init(weightsDir: URL, dinoDir: URL) {
+        self.weightsDir = weightsDir
+        self.dinoDir = dinoDir
+    }
+
+    public typealias Progress = (_ stage: Int, _ message: String) -> Void
+
+    public func callAsFunction(image: RGBAImage, coarse: TriangleMesh, options: Direct3DV3Options,
+                               progress: Progress? = nil) throws -> TriangleMesh {
+        guard Self.resolutions.contains(options.resolution) else { throw CheckpointError.mismatch(missing: ["resolution"], unused: []) }
+        let pixels = prepareImage(image)
+        eval(pixels)
+        if encoder == nil {
+            encoder = DINOv3FeatureExtractor(weights: try loadArrays(url: dinoDir.appending(path: "model.safetensors")),
+                                             dtype: options.dtype)
+        }
+        var mesh = coarse
+        for stage in Self.resolutions where stage <= options.resolution {
+            mesh = try generateStage(mesh, pixels: pixels, stage: stage, options: options, progress: progress)
+            options.onStage?(stage, mesh)
+            MLX.Memory.clearCache()
+        }
+        return mesh
+    }
+
+    func generateStage(_ coarse: TriangleMesh, pixels: MLXArray, stage: Int, options: Direct3DV3Options,
+                       progress: Progress?) throws -> TriangleMesh {
+        let t0 = Date()
+        let (config, denoiser) = try loadDenoiser(stageDir: weightsDir.appending(path: "shape_transformers_\(stage)"),
+                                                  dtype: options.dtype)
+        let patchSize = config.denoiser.patch_size
+        let (coordsFlat, _) = try meshPatches(coarse, resolution: stage, patchSize: patchSize, maxTokens: options.maxTokens)
+        let n = coordsFlat.count / 4
+        let coords = MLXArray(coordsFlat, [n, 4])
+        progress?(stage, "\(n) tokens")
+        let context = encoder!(normalized: encoderInput(pixels, size: config.image_size).asType(options.dtype))
+        eval(context)
+        var sampling = SamplerOptions(config.sampling)
+        if let s = options.steps[stage] { sampling.steps = s }
+        if let g = options.guidanceScale[stage] { sampling.guidanceScale = g }
+        let noise: NoiseSource = options.noise[stage].map { .golden($0) } ?? .seeded(options.seed &+ UInt64(stage))
+        let sdf = sampleX0(model: denoiser, latentsIndex: coords, cond: context, noise: noise, options: sampling,
+                           progress: { i, total in progress?(stage, String(format: "step %d/%d  %.0f s", i, total, Date().timeIntervalSince(t0))) })
+        let sdfHost = sdf.asType(.float32).asArray(Float.self)
+        var index3 = [Int32](repeating: 0, count: n * 3)
+        for i in 0 ..< n { for a in 0 ..< 3 { index3[i * 3 + a] = coordsFlat[i * 4 + 1 + a] } }
+        let mesh = try sparseMCInfer(latentSDF: sdfHost, latentIndex: index3, voxelSize: stage, patchSize: patchSize,
+                                     mcThreshold: options.mcThreshold ?? config.mc_threshold)
+        progress?(stage, String(format: "%d vertices, %d faces, %.0f s", mesh.vertexCount, mesh.faceCount, Date().timeIntervalSince(t0)))
+        return mesh
+    }
+}
