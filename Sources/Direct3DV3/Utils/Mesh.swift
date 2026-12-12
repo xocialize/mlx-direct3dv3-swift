@@ -22,7 +22,11 @@ private func u32(_ d: Data, _ o: Int) -> Int {
 }
 
 public func loadCoarse(_ url: URL) throws -> TriangleMesh {
-    let data = try Data(contentsOf: url)
+    try loadCoarse(data: try Data(contentsOf: url))
+}
+
+/// Positions and triangles of every mesh node of a GLB (node transforms applied), as one triangle soup.
+public func loadCoarse(data: Data) throws -> TriangleMesh {
     guard data.count >= 20, u32(data, 0) == 0x4654_6C67 else { throw MeshIOError.notGLB }
     var off = 12
     var json: [String: Any] = [:]
@@ -119,6 +123,11 @@ public func loadCoarse(_ url: URL) throws -> TriangleMesh {
 
 /// Writes positions + uint32 indices as a single-primitive GLB.
 public func writeGLB(_ mesh: TriangleMesh, to url: URL) throws {
+    try glbData(mesh).write(to: url)
+}
+
+/// Positions + uint32 indices as single-primitive GLB bytes.
+public func glbData(_ mesh: TriangleMesh) -> Data {
     var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
     for v in 0 ..< mesh.vertexCount {
         let p = SIMD3(mesh.vertices[v * 3], mesh.vertices[v * 3 + 1], mesh.vertices[v * 3 + 2])
@@ -136,7 +145,7 @@ public func writeGLB(_ mesh: TriangleMesh, to url: URL) throws {
                        "min": [lo.x, lo.y, lo.z], "max": [hi.x, hi.y, hi.z]],
                       ["bufferView": 1, "componentType": 5125, "count": mesh.faces.count, "type": "SCALAR"]],
     ]
-    var j = try JSONSerialization.data(withJSONObject: json)
+    var j = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
     while j.count % 4 != 0 { j.append(0x20) }
     var out = Data()
     func put(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { out.append(contentsOf: $0) } }
@@ -145,7 +154,7 @@ public func writeGLB(_ mesh: TriangleMesh, to url: URL) throws {
     put(posBytes + idxBytes); put(0x004E_4942)
     mesh.vertices.withUnsafeBytes { out.append(contentsOf: $0) }
     mesh.faces.withUnsafeBytes { out.append(contentsOf: $0) }
-    try out.write(to: url)
+    return out
 }
 
 /// Vertex-based F-score and Chamfer between two dense meshes (marching-cubes vertices sample the surface at the

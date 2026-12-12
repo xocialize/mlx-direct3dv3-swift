@@ -151,7 +151,7 @@ case "forward", "sample":
         var opts = SamplerOptions(cfg.sampling)
         opts.skipUnusedUncond = arg("full-uncond", "0") == "0"
         let keep: Set<Int> = [0, opts.steps / 2, opts.steps - 1]
-        let latents = sampleX0(model: model, latentsIndex: coords, cond: context, noise: .golden(noise), options: opts,
+        let latents = try sampleX0(model: model, latentsIndex: coords, cond: context, noise: .golden(noise), options: opts,
             onStep: { i, xt, xc, _, out in
                 guard keep.contains(i) else { return }
                 let g = golden(String(format: "%@_step%02d", s, i))

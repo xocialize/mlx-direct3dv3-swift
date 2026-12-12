@@ -31,10 +31,20 @@ public enum ImageError: Error, CustomStringConvertible {
 
 /// Decodes an 8-bit PNG (gray, gray + alpha, RGB or RGBA) to straight RGBA bytes without colour management.
 public func loadRGBA(_ url: URL) throws -> RGBAImage {
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw ImageError.unreadable(url.path) }
+    return try decodeRGBA(src, label: url.path)
+}
+
+/// `loadRGBA` from encoded bytes (PNG or JPEG).
+public func loadRGBA(data: Data) throws -> RGBAImage {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { throw ImageError.unreadable("image bytes") }
+    return try decodeRGBA(src, label: "image bytes")
+}
+
+private func decodeRGBA(_ src: CGImageSource, label: String) throws -> RGBAImage {
+    guard let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
           let data = img.dataProvider?.data
-    else { throw ImageError.unreadable(url.path) }
+    else { throw ImageError.unreadable(label) }
     let w = img.width, h = img.height, bpr = img.bytesPerRow
     guard img.bitsPerComponent == 8 else { throw ImageError.unsupported("\(img.bitsPerComponent) bits per component") }
     let channels = img.bitsPerPixel / 8

@@ -32,8 +32,8 @@ public typealias SamplingStepTap = (Int, MLXArray, MLXArray, MLXArray?, MLXArray
 
 public func sampleX0(
     model: SparseDiT, latentsIndex: MLXArray, cond: MLXArray, noise: NoiseSource, options: SamplerOptions,
-    onStep: SamplingStepTap? = nil, progress: ((Int, Int) -> Void)? = nil
-) -> MLXArray {
+    onStep: SamplingStepTap? = nil, isCancelled: (() -> Bool)? = nil, progress: ((Int, Int) -> Void)? = nil
+) throws -> MLXArray {
     let n = latentsIndex.dim(0)
     let d = model.config.patch_size * model.config.patch_size * model.config.patch_size * model.outChannels
     var key: MLXArray?
@@ -52,6 +52,7 @@ public func sampleX0(
     let windows = SparseDiT.partitions(index: latentsIndex, config: model.config)
     let steps = options.steps
     for i in 0 ..< steps {
+        if isCancelled?() == true { throw CancellationError() }   // one check per step (engine CAN cadence)
         let t = Float(i) / Float(steps)                    // torch.linspace(0, 1, steps + 1)
         let tNext = Float(i + 1) / Float(steps)
         let timestep = MLXArray([t])

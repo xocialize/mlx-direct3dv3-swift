@@ -27,6 +27,8 @@ public struct Direct3DV3Options {
     public var stageInputs: [Int: TriangleMesh] = [:]
     /// Called with each stage's mesh (after hole filling), for gates and previews.
     public var onStage: ((Int, TriangleMesh) -> Void)?
+    /// Polled once per sampler step and at each stage seam; returning true throws `CancellationError`.
+    public var isCancelled: (() -> Bool)?
     public init() {}
 }
 
@@ -35,6 +37,9 @@ public final class Direct3DV3Pipeline {
     let weightsDir: URL
     let dinoDir: URL
     var encoder: DINOv3FeatureExtractor?
+    /// Denoisers kept resident by `preload` (an engine lane); a stage not here is loaded for the run and freed.
+    var resident: [Int: (StageConfig, SparseDiT)] = [:]
+    var residentDType: DType?
 
     /// weightsDir: the Direct3D-V3-1.1 snapshot (shape_transformers_<res>/{config.json, model.safetensors}).
     /// dinoDir: the facebook/dinov3-vith16plus-pretrain-lvd1689m snapshot.
@@ -44,6 +49,20 @@ public final class Direct3DV3Pipeline {
     }
 
     public typealias Progress = (_ stage: Int, _ message: String) -> Void
+
+    /// Loads DINOv3 and the denoisers of every stage up to `resolution` and keeps them resident, so a run reads
+    /// nothing from disk (an engine lane's prepare). Idempotent.
+    public func preload(resolution: Int, dtype: DType) throws {
+        if encoder == nil {
+            encoder = DINOv3FeatureExtractor(weights: try loadArrays(url: dinoDir.appending(path: "model.safetensors")),
+                                             dtype: dtype)
+        }
+        for stage in Self.resolutions where stage <= resolution && resident[stage] == nil {
+            resident[stage] = try loadDenoiser(stageDir: weightsDir.appending(path: "shape_transformers_\(stage)"),
+                                               dtype: dtype)
+        }
+        residentDType = dtype
+    }
 
     public func callAsFunction(image: RGBAImage, coarse: TriangleMesh, options: Direct3DV3Options,
                                progress: Progress? = nil) throws -> TriangleMesh {
@@ -57,18 +76,20 @@ public final class Direct3DV3Pipeline {
         var mesh = coarse
         for stage in Self.resolutions where stage <= options.resolution && stage >= options.startStage {
             if let given = options.stageInputs[stage] { mesh = given }
+            if options.isCancelled?() == true { throw CancellationError() }
             mesh = try generateStage(mesh, pixels: pixels, stage: stage, options: options, progress: progress)
             options.onStage?(stage, mesh)
             MLX.Memory.clearCache()
         }
+        if options.isCancelled?() == true { throw CancellationError() }
         return exportMesh(mesh, targetFaces: options.targetFaces)
     }
 
     func generateStage(_ coarse: TriangleMesh, pixels: MLXArray, stage: Int, options: Direct3DV3Options,
                        progress: Progress?) throws -> TriangleMesh {
         let t0 = Date()
-        let (config, denoiser) = try loadDenoiser(stageDir: weightsDir.appending(path: "shape_transformers_\(stage)"),
-                                                  dtype: options.dtype)
+        let (config, denoiser) = try resident[stage].flatMap { residentDType == options.dtype ? $0 : nil }
+            ?? loadDenoiser(stageDir: weightsDir.appending(path: "shape_transformers_\(stage)"), dtype: options.dtype)
         let patchSize = config.denoiser.patch_size
         let (coordsFlat, _) = try meshPatches(coarse, resolution: stage, patchSize: patchSize, maxTokens: options.maxTokens)
         let n = coordsFlat.count / 4
@@ -80,8 +101,9 @@ public final class Direct3DV3Pipeline {
         if let s = options.steps[stage] { sampling.steps = s }
         if let g = options.guidanceScale[stage] { sampling.guidanceScale = g }
         let noise: NoiseSource = options.noise[stage].map { .golden($0) } ?? .seeded(options.seed &+ UInt64(stage))
-        let sdf = sampleX0(model: denoiser, latentsIndex: coords, cond: context, noise: noise, options: sampling,
-                           progress: { i, total in progress?(stage, String(format: "step %d/%d  %.0f s", i, total, Date().timeIntervalSince(t0))) })
+        let sdf = try sampleX0(model: denoiser, latentsIndex: coords, cond: context, noise: noise, options: sampling,
+                               isCancelled: options.isCancelled, progress: { i, total in progress?(stage, String(format: "step %d/%d  %.0f s", i, total, Date().timeIntervalSince(t0))) })
+        if options.isCancelled?() == true { throw CancellationError() }
         let sdfHost = sdf.asType(.float32).asArray(Float.self)
         var index3 = [Int32](repeating: 0, count: n * 3)
         for i in 0 ..< n { for a in 0 ..< 3 { index3[i * 3 + a] = coordsFlat[i * 4 + 1 + a] } }
