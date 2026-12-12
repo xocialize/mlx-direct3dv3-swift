@@ -16,6 +16,9 @@ public struct Direct3DV3Options {
     /// Per-stage injected noise ([steps + 1, N, 512]); used for golden replays. Missing stages use `seed`.
     public var noise: [Int: MLXArray] = [:]
     public var dtype: DType = .float32
+    /// Per-stage coarse mesh overriding the previous stage's output (golden replays feed each stage the oracle's input,
+    /// so its noise lines up with the token count).
+    public var stageInputs: [Int: TriangleMesh] = [:]
     /// Called with each stage's mesh (after hole filling), for gates and previews.
     public var onStage: ((Int, TriangleMesh) -> Void)?
     public init() {}
@@ -47,6 +50,7 @@ public final class Direct3DV3Pipeline {
         }
         var mesh = coarse
         for stage in Self.resolutions where stage <= options.resolution {
+            if let given = options.stageInputs[stage] { mesh = given }
             mesh = try generateStage(mesh, pixels: pixels, stage: stage, options: options, progress: progress)
             options.onStage?(stage, mesh)
             MLX.Memory.clearCache()

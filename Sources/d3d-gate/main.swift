@@ -243,7 +243,15 @@ case "pipeline":
     opts.resolution = Int(arg("resolution", "1024"))!
     opts.dtype = dtype
     let replay = arg("noise", "golden") == "golden"
-    if replay { for st in [512, 1024] where st <= opts.resolution { opts.noise[st] = golden("s\(st)_noise")["noise"]! } }
+    if replay {
+        for st in [512, 1024] where st <= opts.resolution {
+            opts.noise[st] = golden("s\(st)_noise")["noise"]!
+            if st > 512 {
+                let gp = golden("s\(st)_patches")
+                opts.stageInputs[st] = TriangleMesh(vertices: gp["vertices"]!.asArray(Float.self), faces: gp["faces"]!.asType(.int32).asArray(Int32.self))
+            }
+        }
+    }
     let compareTo = arg("compare", replay ? "golden" : "none")
     opts.onStage = { st, mesh in
         guard compareTo == "golden" else { return }
@@ -262,6 +270,15 @@ case "pipeline":
     let mesh = try pipe(image: rgba, coarse: coarse, options: opts, progress: { st, msg in log("[\(st)] \(msg)") })
     let outPath = arg("out", "")
     if outPath != "" { try writeGLB(mesh, to: URL(fileURLWithPath: outPath)); log("wrote \(outPath)") }
+    // A different sample (seeded noise) of the same input: agreement with upstream's exported GLB is loose by nature.
+    if arg("compare-glb", "") != "" {
+        let ref = try loadCoarse(URL(fileURLWithPath: arg("compare-glb", "")))
+        for tau in [Float(0.005), 0.01] {
+            let m = meshAgreement(mesh, ref, tau: tau)
+            log(String(format: "vs %@ tau %.3f: precision %.4f recall %.4f F %.4f chamfer %.2e", (arg("compare-glb", "") as NSString).lastPathComponent,
+                       tau, m.precision, m.recall, m.fscore, m.chamfer))
+        }
+    }
 
 default:
     log("unknown mode \(mode)"); exit(2)
