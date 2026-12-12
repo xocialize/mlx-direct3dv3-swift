@@ -159,6 +159,62 @@ case "forward", "sample":
         compare("final latents", latents, golden("\(s)_final")["latents"]!)
     }
 
+case "mesh":
+    // CPU geometry against the goldens, each step fed the golden input of that step.
+    func i32(_ a: MLXArray) -> [Int32] { a.asType(.int32).asArray(Int32.self) }
+    func f32(_ a: MLXArray) -> [Float] { a.asType(.float32).asArray(Float.self) }
+    func setReport(_ name: String, ours: [[Int32]], ref: [[Int32]]) {
+        let a = Set(ours), b = Set(ref)
+        let inter = a.intersection(b).count
+        let iou = Double(inter) / Double(max(1, a.union(b).count))
+        let ordered = ours == ref
+        let line = String(format: "%@ %-20@ ours %d, golden %d, IoU %.6f, same order %@", iou >= 0.999 ? "PASS" : "FAIL",
+                          name as NSString, ours.count, ref.count, iou, ordered ? "yes" : "no")
+        log(line); report.lines.append(line); report.worst = min(report.worst, iou >= 0.999 ? 1 : iou)
+    }
+    func rows(_ flat: [Int32], _ w: Int) -> [[Int32]] { stride(from: 0, to: flat.count, by: w).map { Array(flat[$0 ..< $0 + w]) } }
+
+    // 1. mesh_patches
+    let gp = golden("\(s)_patches")
+    let mesh = TriangleMesh(vertices: f32(gp["vertices"]!), faces: i32(gp["faces"]!))
+    var tv = Date()
+    let (coords, scale) = try meshPatches(mesh, resolution: stage, patchSize: 8, maxTokens: 180_000)
+    log(String(format: "voxelize %.2f s (scale %.4f)", Date().timeIntervalSince(tv), scale))
+    setReport("patches", ours: rows(coords, 4), ref: rows(i32(gp["coords"]!), 4))
+
+    // 2. sparse marching cubes (before fill) and 3. hole fill, from the golden SDF
+    let gm = golden("\(s)_mc_in"), gout = golden("\(s)_mc_out"), gfill = golden("\(s)_fill")
+    tv = Date()
+    let raw = try sparseMarchingCubes(latentSDF: f32(gm["sdf"]!), latentIndex: i32(gm["coords"]!), voxelSize: stage,
+                                      patchSize: 8, mcThreshold: gm["mc_threshold"]!.item(Float.self))
+    log(String(format: "marching cubes %.2f s: %d vertices, %d faces", Date().timeIntervalSince(tv), raw.vertexCount, raw.faceCount))
+    let refV = f32(gout["vertices"]!)
+    if refV.count == raw.vertices.count {
+        var maxd: Float = 0
+        for i in 0 ..< refV.count { maxd = max(maxd, abs(refV[i] - raw.vertices[i])) }
+        let ok = maxd < 1e-5
+        let line = String(format: "%@ vertices             %d, max |d| %.3g (index order)", ok ? "PASS" : "FAIL", raw.vertexCount, maxd)
+        log(line); report.lines.append(line); if !ok { report.worst = 0 }
+    } else {
+        log("FAIL vertices count \(raw.vertexCount) vs golden \(refV.count / 3)"); report.worst = 0
+    }
+    let refBefore = i32(gfill["faces_before"]!)
+    log("faces before fill: ours \(raw.faceCount), golden \(refBefore.count / 3), identical \(raw.faces == refBefore)")
+    if raw.faces != refBefore { setReport("faces before fill", ours: rows(raw.faces, 3), ref: rows(refBefore, 3)) }
+    tv = Date()
+    let filled = fillHoles(vertices: refV, faces: refBefore, maxEdgeLength: 0.30)
+    let refAfter = i32(gfill["faces_after"]!)
+    log(String(format: "fill holes %.2f s: %d -> %d faces (golden %d), identical %@", Date().timeIntervalSince(tv),
+               refBefore.count / 3, filled.count / 3, refAfter.count / 3, filled == refAfter ? "yes" : "no"))
+    if filled != refAfter {
+        setReport("faces after fill", ours: rows(filled, 3), ref: rows(refAfter, 3))
+        let o = rows(filled, 3), r = rows(refAfter, 3)
+        let firstDiff = (0 ..< min(o.count, r.count)).first { o[$0] != r[$0] } ?? -1
+        let kept = Set(o.map { Set($0) }), refKept = Set(r.map { Set($0) })
+        log("first differing face \(firstDiff) of \(o.count); as unordered triangles: ours-only \(kept.subtracting(refKept).count), golden-only \(refKept.subtracting(kept).count)")
+        for (a, b) in zip(o, r).dropFirst(max(0, firstDiff)).prefix(6) { log("  ours \(a)  golden \(b)") }
+    }
+
 default:
     log("unknown mode \(mode)"); exit(2)
 }
