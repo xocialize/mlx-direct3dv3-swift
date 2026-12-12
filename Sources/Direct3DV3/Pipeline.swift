@@ -16,6 +16,8 @@ public struct Direct3DV3Options {
     /// Per-stage injected noise ([steps + 1, N, 512]); used for golden replays. Missing stages use `seed`.
     public var noise: [Int: MLXArray] = [:]
     public var dtype: DType = .float32
+    /// Upstream export_mesh: reduce the final mesh to this many faces with the pyfqmr port (nil: keep it whole).
+    public var targetFaces: Int? = 4_000_000
     /// Per-stage coarse mesh overriding the previous stage's output (golden replays feed each stage the oracle's input,
     /// so its noise lines up with the token count).
     public var stageInputs: [Int: TriangleMesh] = [:]
@@ -55,7 +57,7 @@ public final class Direct3DV3Pipeline {
             options.onStage?(stage, mesh)
             MLX.Memory.clearCache()
         }
-        return mesh
+        return exportMesh(mesh, targetFaces: options.targetFaces)
     }
 
     func generateStage(_ coarse: TriangleMesh, pixels: MLXArray, stage: Int, options: Direct3DV3Options,

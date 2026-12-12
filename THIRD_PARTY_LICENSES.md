@@ -6,6 +6,7 @@ The Swift files in this package are ports of Direct3D-V3, so they keep its MIT t
 | What | Licence | Where it enters |
 |---|---|---|
 | Direct3D-V3 (DreamTechAI/Direct3D-V3 @ 9429fd8), with its `third_party/voxelization` and `third_party/fill_holes` kernels | MIT | ported source: every file under `Sources/Direct3DV3` follows the upstream file of the same name |
+| pyfqmr 0.5.0 `Simplify.h` (Kramer84, @ 5aee5c3), from Sven Forstmann's Fast-Quadric-Mesh-Simplification | MIT | ported source: `Utils/Simplify.swift`, bit-exact against `Simplify.h` built without FMA contraction |
 | scikit-image `CASESCLASSIC` marching-cubes table | BSD-3-Clause | the data table in `Utils/MarchingCubesTable.swift` |
 | `Utils/MemoryGuard.swift` | MIT (Xocialize, from mlx-ultratex-swift) | vendored source |
 | mlx-swift | MIT (Apple / ml-explore) | package dependency |
@@ -21,4 +22,4 @@ A run needs these from their publishers:
   goes with any build that runs it.
 
 Not used: VecShape and its Tencent-licensed parts (route (a), AB-D-0322), BiRefNet (the pipeline takes an RGBA
-cutout), Qwen (upstream's optional normal-map enhancer, research-only), and pyfqmr (decimation is not ported yet).
+cutout), Qwen (upstream's optional normal-map enhancer, research-only).

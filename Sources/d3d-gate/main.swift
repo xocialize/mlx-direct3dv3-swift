@@ -246,6 +246,7 @@ case "pipeline":
     var opts = Direct3DV3Options()
     opts.resolution = Int(arg("resolution", "1024"))!
     opts.dtype = dtype
+    opts.targetFaces = arg("target-faces", "4000000") == "0" ? nil : Int(arg("target-faces", "4000000"))!
     let replay = arg("noise", "golden") == "golden"
     if replay {
         for st in [512, 1024] where st <= opts.resolution {
@@ -342,6 +343,20 @@ case "bench":
                    Double(MLX.Memory.peakMemory) / 1_073_741_824))
         if let reference { compare(label + " vs first", out, reference, gate: 0.999) } else { reference = out.asType(.float32); eval(reference!) }
     }
+
+case "simplify":
+    // pyfqmr port: reduce a GLB (or the golden s<stage>_mc_out) to --target faces and write it, for comparison with
+    // pyfqmr's own output (Tools/check_simplify.py).
+    let src: TriangleMesh
+    if arg("coarse", "") != "" { src = try loadCoarse(URL(fileURLWithPath: arg("coarse", ""))) } else {
+        let g = golden("\(s)_mc_out")
+        src = TriangleMesh(vertices: g["vertices"]!.asArray(Float.self), faces: g["faces"]!.asType(.int32).asArray(Int32.self))
+    }
+    let target = Int(arg("target", "1000000"))!
+    let ts = Date()
+    let out = simplifyMesh(src, targetCount: target)
+    log(String(format: "simplify %d -> %d faces (%d vertices) in %.1f s", src.faceCount, out.faceCount, out.vertexCount, Date().timeIntervalSince(ts)))
+    try writeGLB(out, to: URL(fileURLWithPath: arg("out", "/tmp/simplified.glb")))
 
 default:
     log("unknown mode \(mode)"); exit(2)

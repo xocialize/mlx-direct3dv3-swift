@@ -1,4 +1,4 @@
-// Port of upstream direct3d/utils/mesh.py, minus pyfqmr decimation (export writes the full mesh for now).
+// Port of upstream direct3d/utils/mesh.py (load_coarse; export_mesh lives in Simplify.swift with the pyfqmr port).
 // load_coarse is trimesh.load(path, force="mesh", process=False): every triangle primitive of the default scene, node
 // transforms applied, concatenated, no vertex merging. Only GLB is read here (the TRELLIS.2 and Pixal3D output).
 

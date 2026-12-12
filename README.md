@@ -26,12 +26,15 @@ Every mode runs under a hard memory cap (`--max-gb`), because several sessions s
 
 ## Differences from upstream
 
-- **Attention:** exact attention computed in query chunks under a score budget (`SparseAttentionOptions`) in place of
-  flash attention. It is exact at any chunk size.
+- **Attention:** MLX's fused attention in place of flash-attn varlen, one call per window. MLX takes head_dim 96 (the
+  NAX kernel in bf16 on M5), so nothing materialises the score matrix. `SparseAttentionOptions` can still split
+  queries into chunks under a budget; the result is exact at any chunk size.
+- **Decoder:** the 4-channel LayerNorm and pixel MLP are written over channel slices under `compile` (same math, but
+  no row reductions or K = 4 matmuls over 512 rows per token).
 - **Voxelizer:** on the CPU, with a 1-voxel bounding margin in place of the kernel's 9, and no dense grid. The
   output is the same voxel set.
 - **Noise:** MLX's RNG cannot reproduce torch's generator. `NoiseSource.golden` replays the oracle's draws for
   gates.
-- **Not ported:** BiRefNet (pass an RGBA cutout) and pyfqmr decimation to 4M faces (the full mesh is written).
+- **Not ported:** BiRefNet (pass an RGBA cutout).
 
 See `THIRD_PARTY_LICENSES.md`. DINOv3 is gated and its licence goes with any build that runs it.
