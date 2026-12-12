@@ -18,6 +18,7 @@
 import Foundation
 import MLX
 import MLXNN
+import MLXRandom
 import Direct3DV3
 
 func arg(_ name: String, _ fallback: String) -> String {
@@ -34,9 +35,11 @@ let weightsDir = URL(fileURLWithPath: arg("weights", "/Volumes/DEV_VOL1/Models/m
 let dinoDir = URL(fileURLWithPath: arg("dino", "/Volumes/DEV_VOL1/Models/models--facebook--dinov3-vith16plus-pretrain-lvd1689m/snapshots/c807c9eeea853df70aec4069e6f56b28ddc82acc"))
 let dtype: DType = arg("dtype", "fp32") == "bf16" ? .bfloat16 : .float32
 let capGB = Double(arg("max-gb", mode == "partition" ? "8" : "40"))!
-SparseAttentionOptions.scoreBudgetBytes = Int(Double(arg("budget-gb", "2"))! * 1_073_741_824)
+SparseAttentionOptions.scoreBudgetBytes = Int(Double(arg("budget-gb", "1024"))! * 1_073_741_824)
 SparseAttentionOptions.padHeadDim = Int(arg("pad", "0"))!
 PixelAttentionBlock.chunkSize = Int(arg("chunk", "1024"))!
+PixelAttentionBlock.useCompile = arg("compile", "1") == "1"
+PixelAttentionBlock.narrowChannelOps = arg("narrow", "1") == "1"
 
 let available = D3DMemory.guardProcess(capGB: capGB, label: "d3d-gate")
 log("memory: \(Int(available)) GB available, cap \(Int(capGB)) GB; dtype \(dtype); pad \(SparseAttentionOptions.padHeadDim)")
@@ -283,6 +286,61 @@ case "pipeline":
             log(String(format: "vs %@ tau %.3f: precision %.4f recall %.4f F %.4f chamfer %.2e", (arg("compare-glb", "") as NSString).lastPathComponent,
                        tau, m.precision, m.recall, m.fscore, m.chamfer))
         }
+    }
+
+case "bench":
+    // One SparseDiT forward on a real token set (the coarse GLB voxelized at --stage), random latents and context,
+    // timed per variant: "<budget-gb>:<dtype>" pairs in --variants. The first variant is the reference; the others
+    // report cosine against it. Run under `bridge gpu run --require-quiet` for numbers worth filing.
+    let coarse = try loadCoarse(URL(fileURLWithPath: arg("coarse", "")))
+    let (coordsFlat, _) = try meshPatches(coarse, resolution: stage, patchSize: 8, maxTokens: 180_000)
+    let n = coordsFlat.count / 4
+    let coords = MLXArray(coordsFlat, [n, 4])
+    MLXRandom.seed(7)
+    let xt = MLXRandom.normal([n, 512])
+    let ctx = MLXRandom.normal([1, (stage / 16) * (stage / 16) + 5, 5120])   // DINOv3 patches + cls + 4 registers
+    let variants = arg("variants", "2:fp32,1000:fp32,1000:bf16").split(separator: ",").map { v -> (Double, DType) in
+        let p = v.split(separator: ":"); return (Double(p[0])!, p[1] == "bf16" ? .bfloat16 : .float32)
+    }
+    let repeats = Int(arg("repeats", "2"))!
+    var reference: MLXArray?
+    var loaded: (DType, SparseDiT)?
+    for (budget, dt) in variants {
+        if loaded?.0 != dt {
+            loaded = nil; MLX.Memory.clearCache()
+            loaded = (dt, try loadDenoiser(stageDir: weightsDir.appending(path: "shape_transformers_\(stage)"), dtype: dt).1)
+        }
+        let model = loaded!.1
+        SparseAttentionOptions.scoreBudgetBytes = Int(budget * 1_073_741_824)
+        let windows = SparseDiT.partitions(index: coords, config: model.config)
+        let sq = { (w: WindowPartition) in w.seqLens.reduce(0.0) { $0 + Double($1) * Double($1) } }
+        // Per forward: 22 blocks + 2 decoder blocks, each attending 8 heads over plain and 8 over shifted windows,
+        // QK^T and PV at 2 flops per multiply-add each -> 4 * D flops per (query, key) pair per head.
+        let attnFlops = 24.0 * 8 * 4 * 96 * (sq(windows.0) + sq(windows.1))
+        log(String(format: "windows: plain max %d, shifted max %d; attention %.1f TFLOP per forward",
+                   windows.0.seqLens.max() ?? 0, windows.1.seqLens.max() ?? 0, attnFlops / 1e12))
+        var out = MLXArray(0)
+        var times: [Double] = []
+        MLX.Memory.peakMemory = 0
+        for _ in 0 ..< repeats {
+            SparseAttentionOptions.chunksIssued = 0
+            let t = Date()
+            out = model(xt.asType(dt), index: coords, t: MLXArray([Float(0.5)]), cond: ctx.asType(dt), windows: windows)
+            eval(out)
+            times.append(Date().timeIntervalSince(t))
+        }
+        let label = String(format: "budget %.0f GiB %@", budget, dt == .bfloat16 ? "bf16" : "fp32")
+        if arg("profile", "0") == "1" {
+            D3DProfile.on = true; D3DProfile.totals = [:]
+            eval(model(xt.asType(dt), index: coords, t: MLXArray([Float(0.5)]), cond: ctx.asType(dt), windows: windows))
+            D3DProfile.on = false
+            let parts = D3DProfile.totals.sorted { $0.value > $1.value }.map { String(format: "%@ %.2f s", $0.key, $0.value) }
+            log(label + " profile: " + parts.joined(separator: ", "))
+        }
+        log(String(format: "%@: %d tokens, forward %@ s, %d attention calls, MLX peak %.1f GB", label, n,
+                   times.map { String(format: "%.2f", $0) }.joined(separator: " / "), SparseAttentionOptions.chunksIssued,
+                   Double(MLX.Memory.peakMemory) / 1_073_741_824))
+        if let reference { compare(label + " vs first", out, reference, gate: 0.999) } else { reference = out.asType(.float32); eval(reference!) }
     }
 
 default:

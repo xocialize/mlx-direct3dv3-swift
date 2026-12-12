@@ -107,6 +107,7 @@ public final class SparseDiTBlock: Module {
         if let skipLinear, let skipNorm, let skipValue {
             x = skipNorm(skipLinear(concatenated([skipValue, x], axis: -1)))
         }
+        D3DProfile.mark("skip+norm")
         let mod = split(adaLNModulation(silu32(c)).squeezed(axis: 1), parts: 6, axis: 1)   // each [1, hidden]
         let (shiftMSA, scaleMSA, gateMSA, shiftMLP, scaleMLP, gateMLP) = (mod[0], mod[1], mod[2], mod[3], mod[4], mod[5])
         // Self-attention
@@ -114,13 +115,16 @@ public final class SparseDiTBlock: Module {
         let attnOut = attn1(xNorm, index: index, windowCache: windowCache)
         x = x + attnOut * gateMSA
         eval(x)
+        D3DProfile.mark("self-attention")
         // Cross-attention
         x = x + attn2(norm2(x), textStates)
         eval(x)
+        D3DProfile.mark("cross-attention")
         // FFN
         let mlpInputs = norm3(x) * (1 + scaleMLP) + shiftMLP
         x = x + mlp(mlpInputs) * gateMLP
         eval(x)
+        D3DProfile.mark("mlp")
         return x
     }
 }
@@ -179,6 +183,7 @@ public final class SparseDiT: Module {
         _ xIn: MLXArray, index: MLXArray, t tIn: MLXArray, cond: MLXArray,
         windows: (WindowPartition, WindowPartition)? = nil
     ) -> MLXArray {
+        D3DProfile.mark(nil)
         let x = xIn.asType(cond.dtype)
         let t = tEmbedder(tIn.asType(cond.dtype) * config.time_factor)
         Self.tap?("t_embed", t)
@@ -195,7 +200,10 @@ public final class SparseDiT: Module {
         }
         let p3 = config.patch_size * config.patch_size * config.patch_size
         let xr = x.reshaped([-1, p3, config.in_channels])
+        D3DProfile.mark("blocks (other)")
         var out = decoder(xr, s, index: index, windowCache: windowCache)
+        eval(out)
+        D3DProfile.mark("decoder")
         Self.tap?("decoder", out)
         out = out.squeezed(axis: -1)
         return clip(out, min: -1.0, max: 1.0)
@@ -208,5 +216,20 @@ public final class SparseDiT: Module {
         return (calcWindowPartition(coords: host, count: n, windowSize: config.window_size, shiftWindow: 0),
                 calcWindowPartition(coords: host, count: n, windowSize: config.window_size,
                                     shiftWindow: config.shift_window))
+    }
+}
+
+
+/// Wall-time accumulator for the bench mode: mark(name) charges the time since the previous mark to `name`.
+/// Each mark sits right after an eval, so the charge is the GPU work of that section. Off unless `on`.
+public enum D3DProfile {
+    public nonisolated(unsafe) static var on = false
+    public nonisolated(unsafe) static var totals: [String: Double] = [:]
+    nonisolated(unsafe) static var last = Date()
+    public static func mark(_ name: String?) {
+        guard on else { return }
+        let now = Date()
+        if let name { totals[name, default: 0] += now.timeIntervalSince(last) }
+        last = now
     }
 }

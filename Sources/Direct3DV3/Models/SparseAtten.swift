@@ -16,8 +16,10 @@ import MLXFast
 import MLXNN
 
 public enum SparseAttentionOptions {
-    /// Score-matrix budget per chunk, as if the scores were fp32 (bytes).
-    public nonisolated(unsafe) static var scoreBudgetBytes = 1 << 31
+    /// Score-matrix budget per chunk, as if the scores were fp32 (bytes). MLX's fused kernel takes head_dim 96 (on
+    /// M5 GPUs the NAX kernel in bf16), so scores never materialise and whole windows run in one call by default
+    /// (P3 bench, 1024 dress: 34 s vs 38 s per fp32 forward, identical output). Lower it only on a fallback path.
+    public nonisolated(unsafe) static var scoreBudgetBytes = 1 << 40
     /// Zero-pad the head dim to this size before SDPA (0 = off). Exact; for the fused-kernel probe.
     public nonisolated(unsafe) static var padHeadDim = 0
     /// Chunks issued by the last forward (for reporting).
