@@ -5,7 +5,7 @@ takes an RGBA reference image and a coarse mesh in Direct3D-V3's frame, and retu
 (512, then 1024, then 1536) voxelizes the previous mesh, conditions on DINOv3 ViT-H/16+ features, samples the sparse
 SDF with SparseDiT (15 x0 steps, CFG 4), and extracts the mesh with sparse marching cubes plus hole filling.
 
-Work in progress: P3 done of `mlxengine-3d/DEV/Direct3DV3/PLAN.md` (task AB-T-0756). Garments are the target. In v1 the
+Work in progress: phases P0 to P3 of `mlxengine-3d/DEV/Direct3DV3/PLAN.md` (task AB-T-0756) are done. Garments are the target. In v1 the
 coarse input is TRELLIS.2 output, used as it comes, with no VecShape (decision AB-D-0322).
 
 ## Layout
