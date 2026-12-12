@@ -246,6 +246,7 @@ case "pipeline":
     var opts = Direct3DV3Options()
     opts.resolution = Int(arg("resolution", "1024"))!
     opts.dtype = dtype
+    opts.seed = UInt64(arg("seed", "2026"))!
     opts.targetFaces = arg("target-faces", "4000000") == "0" ? nil : Int(arg("target-faces", "4000000"))!
     let replay = arg("noise", "golden") == "golden"
     if replay {
@@ -342,6 +343,13 @@ case "bench":
                    times.map { String(format: "%.2f", $0) }.joined(separator: " / "), SparseAttentionOptions.chunksIssued,
                    Double(MLX.Memory.peakMemory) / 1_073_741_824))
         if let reference { compare(label + " vs first", out, reference, gate: 0.999) } else { reference = out.asType(.float32); eval(reference!) }
+    }
+
+case "tokens":
+    // Voxelize each GLB in --glbs (comma-separated) at --stage and print its token count (CPU only).
+    for path in arg("glbs", "").split(separator: ",") {
+        let (c, _) = try meshPatches(try loadCoarse(URL(fileURLWithPath: String(path))), resolution: stage, patchSize: 8, maxTokens: 180_000)
+        log("\(path): \(c.count / 4) tokens at \(stage)")
     }
 
 case "simplify":
