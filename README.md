@@ -24,15 +24,16 @@ swift build -c release
 
 Every mode runs under a hard memory cap (`--max-gb`), because several sessions share this Mac (AB-L-0342).
 
-## Status (AB-R-1274, AB-R-1275)
+## Status (AB-R-1274, AB-R-1275, AB-R-1276)
 
 - **Gates against the CUDA goldens:** every stage passes. The dress golden replay at 1024 in bf16 gives F 0.9964
   at τ 0.001 against CUDA's mesh.
 - **Default dtype:** bf16 (upstream's path). One 1024 forward pass (106k tokens) takes 18.4 s at a 14 GB MLX peak.
 - **Garments at 1024 (TRELLIS.2 input):** about 5 to 11 min each, 10 to 16 GB MLX peak.
-  - Dress, skirt and hair agree with CUDA within seed variance.
-  - Shoes gain a lining surface inside the heel collar. This is still open.
-- **1536:** runs, in 42 min at a 23 GB MLX peak for the dress. There is no 1536 golden yet.
+  - All four agree with CUDA within seed variance. The shoes golden replay gives F 0.9971 at one voxel
+    (AB-R-1276).
+- **1536:** runs, in 42 min at a 23 GB MLX peak for the dress. The 1536 stage matches a CUDA golden replay:
+  F 0.9980 at one voxel (`--start-stage 1536`).
 - **Output:** reduced to 4M faces with the pyfqmr port, which is bit-exact against `Simplify.h` without FMA
   (`Tools/simplify_harness.cpp`).
 
