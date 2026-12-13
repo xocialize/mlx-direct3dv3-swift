@@ -12,6 +12,7 @@ stages (dual_grid.py, encode_shape_latent.py, encode_ss_latent.py) run on it unc
     renders_cond/<sha256>/       000.png .. 015.png and transforms.json
     renders_cond/metadata.csv    sha256, cond_rendered
     holdout.txt, holdout_gt/<sha256>.glb, eval_testlist.txt   the held-out split, as jobs/make_holdout.py writes it
+    holdout_nearest.csv          each held-out garment's nearest training garment and their Chamfer distance
 
 Which garments: those passing the pilot's filter (AB-R-1280): 1024-stage tokens >= 5000 and silhouette IoU >= 0.9.
 The mesh is the alpha-cut garment (garment_samples.cut_mesh) in Blender world coordinates, normalised with the
@@ -24,8 +25,9 @@ The held-out split is by group, so a held-out garment has no near-copy in traini
 same template mesh with another texture, so a group joins any two garments whose shapes match: symmetric Chamfer
 distance under --dup (default 0.015) between 5,000 surface points each, normalised to a unit bounding box. On the
 pilot's 84 that makes 55 groups, the largest a skirt template worn by 15 avatars. Garments of one avatar are not
-joined: a top and a skirt are different targets, and joining them chains half the set into one group. Groups are shuffled with --seed and taken until --holdout of the garments (default 0.12) are
-held out, as jobs/make_holdout.py does. eval_testlist.txt names the first condition view relative to OUT_DIR, as the
+joined: a top and a skirt are different targets, and joining them chains half the set into one group. Groups are shuffled with --seed and taken whole, as jobs/make_holdout.py does, while each kind
+(tops, bottoms, onepiece) stays within --holdout of its own count (default 0.12, at least one), so the held-out set
+has skirts and dresses and not only tops. eval_testlist.txt names the first condition view relative to OUT_DIR, as the
 community example dataset (suvadityamuk/gso-footwear-trellis2-latents) does.
 """
 import csv
@@ -71,7 +73,7 @@ trained on it, needs its own decision.
 | `metadata.csv` | sha256 (of the garment's name), file_identifier, avatar, kind, group, licence columns |
 | `mesh_dumps/<sha256>.pickle` | the garment with its texture's alpha cut into the triangles, Catmull-Clark level 2, normalised to the unit cube (Z up) |
 | `renders_cond/<sha256>/` | 16 views with the garment's own toon materials, cameras sampled as data_toolkit/render_cond.py samples them, `transforms.json` |
-| `holdout.txt`, `holdout_gt/`, `eval_testlist.txt` | {held} held-out garments: whole groups of template near-copies (Chamfer < {dup}), {frac:.0%} target, seed {seed}; {groups} groups in all |
+| `holdout.txt`, `holdout_gt/`, `eval_testlist.txt`, `holdout_nearest.csv` | {held} held-out garments: whole groups of template near-copies (Chamfer < {dup}), up to {frac:.0%} of each kind, seed {seed}; {groups} groups in all |
 
 Built with `Tools/garments/` in xocialize/mlx-direct3dv3-swift: `vroid_garments_blender.py --subdivide 2 --views 16`,
 `garment_samples.py build` and `cutmesh`, then `trellis2_dataset.py`. The garment filter (1024-stage tokens >= 5000,
@@ -99,6 +101,7 @@ def groups_of(rows, threshold, n=5000):
         p = (p - (lo + hi) / 2) / (hi - lo).max()
         pts.append((p, cKDTree(p)))
     parent = list(range(len(rows)))
+    D = np.zeros((len(rows), len(rows)))
 
     def find(i):
         while parent[i] != i:
@@ -108,10 +111,11 @@ def groups_of(rows, threshold, n=5000):
     for i in range(len(rows)):
         for j in range(i + 1, len(rows)):
             (pi, ki), (pj, kj) = pts[i], pts[j]
-            if (kj.query(pi)[0].mean() + ki.query(pj)[0].mean()) / 2 < threshold:
+            D[i, j] = D[j, i] = (kj.query(pi)[0].mean() + ki.query(pj)[0].mean()) / 2
+            if D[i, j] < threshold:
                 parent[find(i)] = find(j)
     roots = {}
-    return [roots.setdefault(find(i), len(roots)) for i in range(len(rows))]
+    return [roots.setdefault(find(i), len(roots)) for i in range(len(rows))], D
 
 
 def dump(g, transforms):
@@ -146,18 +150,29 @@ def main():
         rows.append(dict(name=d.name, dir=d, sha256=sha_of(d.name), avatar=avatar, kind=kind))
 
     all_avatars = sorted({r['avatar'] for r in rows})
-    for r, g in zip(rows, groups_of(rows, dup)):
+    gids, D = groups_of(rows, dup)
+    for r, g in zip(rows, gids):
         r['group'] = g
     members = {}
     for r in rows:
         members.setdefault(r['group'], []).append(r['name'])
     keys = sorted(members)
     random.Random(seed).shuffle(keys)
+    kind_of = {r['name']: r['kind'] for r in rows}
+    quota = {}
+    for r in rows:
+        quota[r['kind']] = quota.get(r['kind'], 0) + 1
+    quota = {k: max(1, round(frac * v)) for k, v in quota.items()}
+    taken = {k: 0 for k in quota}
     held_names = set()
-    for k in keys:
-        if len(held_names) >= round(frac * len(rows)):
-            break
-        held_names.update(members[k])
+    for k in keys:                                     # whole groups, each kind up to its share
+        need = {}
+        for n in members[k]:
+            need[kind_of[n]] = need.get(kind_of[n], 0) + 1
+        if all(taken[c] + v <= quota[c] for c, v in need.items()):
+            held_names.update(members[k])
+            for c, v in need.items():
+                taken[c] += v
 
     for sub in ('mesh_dumps', 'renders_cond', 'holdout_gt'):
         (out / sub).mkdir(parents=True, exist_ok=True)
@@ -199,6 +214,15 @@ def main():
     write_csv(out / 'mesh_dumps' / 'metadata.csv', [dict(sha256=m['sha256'], mesh_dumped=True) for m in meta])
     write_csv(out / 'renders_cond' / 'metadata.csv', [dict(sha256=m['sha256'], cond_rendered=True) for m in meta])
     (out / 'holdout.txt').write_text('\n'.join(sorted(held)) + '\n')
+    near = []                                          # how novel each held-out garment is
+    train_idx = [j for j, r in enumerate(rows) if r['name'] not in held_names]
+    for i, r in enumerate(rows):
+        if r['name'] in held_names:
+            j = min(train_idx, key=lambda j: D[i, j])
+            near.append(dict(sha256=r['sha256'], file_identifier=r['name'], kind=r['kind'],
+                             nearest_train_sha256=rows[j]['sha256'], nearest_train=rows[j]['name'],
+                             chamfer=round(float(D[i, j]), 4)))
+    write_csv(out / 'holdout_nearest.csv', near)
     (out / 'eval_testlist.txt').write_text('\n'.join(tests) + '\n')
     kinds = {}
     for m in meta:
