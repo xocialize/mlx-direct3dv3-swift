@@ -55,6 +55,16 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
+            name: "d3d-train",
+            dependencies: [
+                "Direct3DV3",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLXRandom", package: "mlx-swift"),
+            ]
+        ),
+        .executableTarget(
             name: "d3d-engine-gate",
             dependencies: [
                 "Direct3DV3", "Direct3DV3Kit",

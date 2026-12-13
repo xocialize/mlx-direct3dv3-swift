@@ -20,6 +20,8 @@ public final class DecoderFinalLayer: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         guard PixelAttentionBlock.narrowChannelOps else { return linear(normFinal(x)) }
+        // Training traces gradients through the plain ops (compile with module state is not used under autograd).
+        if D3DTraining.active { return narrowLinear(narrowLayerNorm(x, normFinal), linear) }
         if compiled == nil {
             compiled = compile(inputs: [self], outputs: []) { [unowned self] x in
                 narrowLinear(narrowLayerNorm(x, normFinal), linear)
@@ -122,34 +124,35 @@ public final class PixelAttentionBlock: Module {
                         windowCache: (WindowPartition, WindowPartition)) -> MLXArray {
         let L = x.dim(0)
         let step = Self.chunkSize
-        if Self.useCompile && compiledA == nil {
+        let useCompile = Self.useCompile && !D3DTraining.active
+        if useCompile && compiledA == nil {
             compiledA = compile(inputs: [self], outputs: []) { [unowned self] in self.chunkA($0) }
             compiledB = compile(inputs: [self], outputs: []) { [unowned self] in self.chunkB($0) }
         }
-        let fa = Self.useCompile ? compiledA! : { [unowned self] in self.chunkA($0) }
-        let fb = Self.useCompile ? compiledB! : { [unowned self] in self.chunkB($0) }
+        let fa = useCompile ? compiledA! : { [unowned self] in self.chunkA($0) }
+        let fb = useCompile ? compiledB! : { [unowned self] in self.chunkB($0) }
         var compactParts: [MLXArray] = []
         for start in stride(from: 0, to: L, by: step) {
             let part = start ..< min(start + step, L)
             let c = fa([x[part], y[part]])[0]
-            eval(c)
+            d3dEval(c)
             compactParts.append(c)
         }
         let compact = compactParts.count == 1 ? compactParts[0] : concatenated(compactParts, axis: 0)
-        eval(compact)
+        d3dEval(compact)
         D3DProfile.mark("decoder: modulate + compact_proj")
         let attended = attn1(compact, index: index, windowCache: windowCache)
-        eval(attended)
+        d3dEval(attended)
         D3DProfile.mark("decoder: attention")
         var outParts: [MLXArray] = []
         for start in stride(from: 0, to: L, by: step) {
             let part = start ..< min(start + step, L)
             let o = fb([x[part], y[part], attended[part]])[0]
-            eval(o)
+            d3dEval(o)
             outParts.append(o)
         }
         let result = outParts.count == 1 ? outParts[0] : concatenated(outParts, axis: 0)
-        eval(result)
+        d3dEval(result)
         D3DProfile.mark("decoder: unproj + pixel mlp")
         return result
     }
@@ -174,7 +177,7 @@ public final class PixelAttentionDecoder: Module {
     func callAsFunction(_ xIn: MLXArray, _ c: MLXArray, index: MLXArray,
                         windowCache: (WindowPartition, WindowPartition)) -> MLXArray {
         var x = inputProj(xIn)
-        eval(x)
+        d3dEval(x)
         D3DProfile.mark("decoder: input_proj")
         for block in resBlocks { x = block(x, c, index: index, windowCache: windowCache) }
         return finalLayer(x)

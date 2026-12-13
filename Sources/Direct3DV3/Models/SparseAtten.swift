@@ -43,10 +43,23 @@ func chunkedAttention(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray) -> MLXArray {
     var start = 0
     while start < Lq {
         let end = min(start + rows, Lq)
-        var part = MLXFast.scaledDotProductAttention(
-            queries: qq[0..., 0..., start ..< end, 0...], keys: kk, values: vv, scale: scale, mask: .none)
+        var part: MLXArray
+        if D3DTraining.active && (end - start <= D3DTraining.unfusedMaxQueries || H == 1) {
+            D3DTraining.unfusedCalls += 1
+            // Under autograd MLX asks the fused kernel for a logsumexp, which its vector kernel (<= 8 queries)
+            // cannot give, and eval throws. A window that small is cheap: write the attention out.
+            // One head: a window's slice is then a row-contiguous view at an offset, and MLX's fused attention
+            // backward ignores the offset (wrong gradients, d3d-train --mode windows --heads 1 --lens 8,40).
+            let qs = qq[0..., 0..., start ..< end, 0...]
+            let w = softmax(matmul(qs * scale, kk.transposed(0, 1, 3, 2)).asType(.float32), axis: -1)
+            part = matmul(w.asType(vv.dtype), vv)
+        } else {
+            if D3DTraining.active { D3DTraining.fusedCalls += 1 }
+            part = MLXFast.scaledDotProductAttention(
+                queries: qq[0..., 0..., start ..< end, 0...], keys: kk, values: vv, scale: scale, mask: .none)
+        }
         if pad > D { part = part[0..., 0..., 0..., 0 ..< D] }
-        eval(part)
+        d3dEval(part)
         parts.append(part)
         SparseAttentionOptions.chunksIssued += 1
         start = end

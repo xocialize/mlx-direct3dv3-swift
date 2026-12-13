@@ -178,8 +178,9 @@ public enum Direct3DV3Tier: Int, Sendable, CaseIterable {
 /// rose 25.16 GB above prepare (res512, a 40-shell guide mesh at 175,616 tokens), 25.73 GB (res1024, the same
 /// guide) and 25.97 GB (res1536, the TRELLIS.2 dress at 178,750 tokens at 1536). Declared 27 GB.
 ///
-/// After evict, MLX active and cache return to 0, but Metal's heap keeps about 20 GB of pages mapped
-/// below MLX until the OS reclaims them or the process exits (AB-L-0081). The package holds nothing.
+/// After evict, MLX active and cache return to 0 and the package holds nothing, but the process can keep
+/// 13-20 GB resident: libmalloc's large-allocation cache keeps the blocks the CPU mesh stage freed (not Metal;
+/// AB-R-1277). A host can turn that cache off with MallocLargeCache=0 in its environment.
 public enum Direct3DV3Footprint {
     static let dino: UInt64 = 1_700_000_000
     static let denoiser: UInt64 = 3_050_000_000

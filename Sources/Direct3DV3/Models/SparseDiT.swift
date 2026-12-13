@@ -114,16 +114,16 @@ public final class SparseDiTBlock: Module {
         let xNorm = norm1(x) * (1 + scaleMSA) + shiftMSA
         let attnOut = attn1(xNorm, index: index, windowCache: windowCache)
         x = x + attnOut * gateMSA
-        eval(x)
+        d3dEval(x)
         D3DProfile.mark("self-attention")
         // Cross-attention
         x = x + attn2(norm2(x), textStates)
-        eval(x)
+        d3dEval(x)
         D3DProfile.mark("cross-attention")
         // FFN
         let mlpInputs = norm3(x) * (1 + scaleMLP) + shiftMLP
         x = x + mlp(mlpInputs) * gateMLP
-        eval(x)
+        d3dEval(x)
         D3DProfile.mark("mlp")
         return x
     }
@@ -202,7 +202,7 @@ public final class SparseDiT: Module {
         let xr = x.reshaped([-1, p3, config.in_channels])
         D3DProfile.mark("blocks (other)")
         var out = decoder(xr, s, index: index, windowCache: windowCache)
-        eval(out)
+        d3dEval(out)
         D3DProfile.mark("decoder")
         Self.tap?("decoder", out)
         out = out.squeezed(axis: -1)

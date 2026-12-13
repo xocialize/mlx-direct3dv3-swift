@@ -42,6 +42,10 @@ public func sanitizeDenoiserKey(_ key: String) -> String {
 /// Reads `<stageDir>/config.json` and `<stageDir>/model.safetensors`; returns the config and the loaded model in `dtype`.
 public func loadDenoiser(stageDir: URL, dtype: DType = .float32) throws -> (StageConfig, SparseDiT) {
     let config = try JSONDecoder().decode(StageConfig.self, from: Data(contentsOf: stageDir.appending(path: "config.json")))
+    if let cam = config.denoiser.cam_channels, cam != 0 {
+        // A training-era checkpoint may carry the camera head; it is not ported, so refuse it instead of trapping.
+        throw CheckpointError.mismatch(missing: [], unused: ["cam_channels = \(cam): the camera head is not ported"])
+    }
     let model = SparseDiT(config.denoiser)
     let raw = try loadArrays(url: stageDir.appending(path: "model.safetensors"))
     var weights: [String: MLXArray] = [:]

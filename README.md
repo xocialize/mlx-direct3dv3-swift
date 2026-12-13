@@ -18,6 +18,9 @@ and `Mesh`; `Pipeline.swift` is the entry point.
 `Direct3DV3Kit` is the MLXEngine package (configuration, lanes, footprint, `Direct3DV3Package`), and
 `d3d-engine-gate` checks it offline and drives it through MLXServeEngine (`e2e`).
 
+`Training.swift` and `d3d-train` are the training-readiness code (P5, below); `Tools/regression.sh` replays the
+CUDA goldens as a regression suite.
+
 `d3d-gate` checks each part against the P1 CUDA goldens, which are on DEV_VOL1 under
 `Evidence/direct3dv3-oracle-2026-12-12/`. Convert them first with `Tools/goldens_to_safetensors.py`.
 
@@ -85,9 +88,12 @@ swift build -c release
   one after another. The peak is the denoiser's first CFG step at the cap; the CPU mesh stage stays near
   1.3 GB of heap. A garment well under the cap peaks lower: the shoes at 1024 rose 8.1 GB. Raising
   `maxTokens` scales the declared activation linearly; that scaling is unmeasured.
-- **After evict,** MLX active and cache return to 0 and the heap to 0.1 GB, but the process keeps about
-  20 GB of Metal pages mapped until the OS reclaims them or the process exits (AB-L-0081). A host
-  planning co-residency after a ceiling run should not assume the floor is back.
+- **After evict,** MLX active and cache return to 0 and live heap allocations to tens of MB, but the process
+  can keep 13-20 GB resident. That memory is libmalloc's large-allocation cache: the CPU mesh stage frees about
+  150 large blocks, and libmalloc keeps them resident and dirty, where phys_footprint and the engine count them.
+  It is not Metal (an earlier version of this README said so; corrected in AB-R-1277). Setting
+  `MallocLargeCache=0` in the host's environment (an app can use `LSEnvironment`) brought idle phys after a
+  refine from 13 GB to 331 MB, with identical geometry. `malloc_zone_pressure_relief` does not release it.
 
 **P4 results (task AB-T-0756):**
 - **Engine path matches the direct path:** an engine-driven run writes the same mesh as `d3d-gate`, byte for byte, for the
@@ -96,6 +102,100 @@ swift build -c release
 - **In the MLXEngine3D app** (Release, sandboxed, driven with AppProbe), the dress ran as TRELLIS.2 in `yUpFront`
   (395 s, 437,524 faces, frame reported `yUpFront`), then eviction, then Direct3D-V3 res1024 (prepare 2.7 s).
   Front lacing is on the front only, with the lace hem and straps, matching the CUDA chain.
+
+## Training readiness (P5)
+
+Upstream has not released its training code. `Training.swift` and `d3d-train` are what the inference code implies,
+kept apart from the gated inference path (inference never sets `D3DTraining.active`).
+
+**The objective.** x0-prediction: `x_t = t * x0 + (1 - t) * noise` with t in [0, 1], the model sees `1000 * t` and
+returns x0. CFG drops the image to zeros. `d3d-train --mode objective` confirms it on the pretrained 1024 denoiser
+(16k tokens of the dress golden):
+
+| t | x0 MSE (after clip) | pre-clip MSE | read as noise | read as velocity | no image |
+|---|---|---|---|---|---|
+| 0.05 | 0.0128 | 0.0142 | 1.73 | 3.84 | 0.0131 |
+| 0.50 | 0.00093 | 0.0036 | 1.77 | 3.93 | 0.00087 |
+| 0.95 | 0.00004 | 0.0027 | 1.77 | 3.93 | 0.00004 |
+
+- The target has variance 0.46, and 54% of it sits at the ±1 clamp.
+- **Loss after the clip.** The model pushes saturated values out to about ±1.2. Its pre-clip error never falls below
+  0.0027, so it was not trained with a pre-clip loss on targets clamped to ±1. `x0Loss` and
+  `blockwiseX0LossAndGrad` therefore default to the loss after the clip; `clipPrediction: false` gives the smooth
+  pre-clip loss.
+- **The image barely matters at 1024.** The token set already carries the shape.
+- **Still unknown:** the t distribution, the condition drop rate, loss weighting, and whether upstream's targets ran
+  past ±1.
+
+**Training code** (`Training.swift`):
+- `trainingForward`: the same math as the forward pass, with the output before the clip.
+- `blockwiseX0LossAndGrad`: a hand-driven backward. The forward stores each block's input and evaluates block by
+  block. The backward walks the decoder, then the blocks in reverse, then the embedders, one `vjp` per segment,
+  evaluated before the next. Use this one.
+- `checkpointed`: gradient checkpointing through MLX's autograd. It is correct, but MLX schedules one large backward
+  graph and keeps every block's recomputed activations alive for the weight gradients. A full fine-tune at 16k
+  tokens passed 48 GB with it, against 17.9 GB blockwise.
+- `LoRALinear` / `applyLoRA`: rank r on every block's attention and MLP projections (220 layers). LoRA math runs in fp32.
+
+**Gradients are right.**
+- **`d3d-train --mode gradcheck`** runs a tiny random SparseDiT in true fp32, depth 5, head dim 96 as released,
+  4 heads, so two per window set.
+  - With two heads per set, self-attention runs MLX's fused backward, as the released 8-per-set configs do.
+    It built 45k fused calls and 21k written-out ones (windows of 8 queries or fewer).
+  - Blockwise, checkpointed and plain autograd agree to 4.7e-7 over all 169 parameters.
+  - LoRA gradients satisfy the chain rule against the base-weight gradient to 1e-6.
+  - Finite differences on 14 tensors, one or more from every part of the model, match to 1.6e-3 or better; the gate is 1e-2.
+  - `--tiny-heads 2` (one head per set, all written out) passes too, with finite differences up to 5.6e-3 on
+    x_embedder.
+- **On the real 1024 denoiser** (`--mode step --compare 1`, 4k tokens of the dress, TF32 off):
+  - The blockwise backward equals checkpointed autograd bit for bit (fp32 full fine-tune, fp32 LoRA and bf16
+    LoRA): both run the same recomputed kernels.
+  - Against plain autograd, which runs a different graph, the worst difference is 9.3e-7 (fp32 LoRA).
+- **Kernels on their own:** MLX's fused attention backward matches written-out attention to 5e-7
+  (`--mode sdpa`); the fast layer-norm and RMS-norm backwards match to 1e-7 (`--mode norms`).
+
+**Cost of a step** (`d3d-train --mode step`): the 1024 denoiser on the dress golden (coords, DINOv3 context, final
+SDF as x0), bf16 weights, blockwise backward, one AdamW update. Times are forward plus backward per step; peaks are
+MLX peaks. Single runs on a shared Mac, not timing receipts.
+
+| Tokens | Full fine-tune (1.52 B) | LoRA rank 16 (16.6 M) |
+|---|---|---|
+| 8,000 | 7.3 s, 15.1 GB | 9.2 s, 7.4 GB |
+| 16,000 | 16.3 s, 17.9 GB | 18.1 s, 10.7 GB |
+| 32,000 | 38.9 s, 26.6 GB | 40.3 s, 17.7 GB |
+| 64,641 (the whole dress) | 50.3 s, 44.4 GB | 59.0 s, 31.8 GB |
+
+- The full fine-tune holds 11.6 GB between steps: bf16 weights, bf16 AdamW moments and the gradients. LoRA
+  peaks 7.2 to 12.6 GB lower; about 8.6 GB of that is optimizer state and gradients it doesn't keep.
+- LoRA steps were 1.4 to 8.7 s slower at every size (single runs). The cause wasn't measured.
+- fp32 master weights were not measured.
+
+**MLX traps found on the way** (all in the code comments):
+- **TF32.** MLX runs fp32 matmuls as TF32 by default (`MLX_ENABLE_TF32=1`), giving about 1e-3 relative error. That
+  is the size of the gradient bugs a check is looking for, so the check modes set `MLX_ENABLE_TF32=0`.
+- **`Module.update(parameters:)` writes in place.** It overwrites the module's existing arrays, so a list taken from
+  the module changes with it. Probes that nudge weights must work on copies.
+- **Short queries under autograd.** Under autograd, attention with ≤ 8 queries throws, because MLX's vector kernel
+  gives no logsumexp. Such windows are written out.
+- **One head, a window at an offset.** With one head, a window's slice is a row-contiguous view at an offset, and
+  MLX's fused attention backward ignores the offset (`--mode windows --heads 1 --lens 8,40`). Single-head attention
+  is written out under training. The released configs use 8 heads per window set, which are copied and unaffected.
+
+**Regression suite** (`Tools/regression.sh quick|full`):
+- It replays CUDA goldens (the oracle's own noise and stage inputs) and gates on forward cosine ≥ 0.9995 and mesh
+  F ≥ 0.99 at one voxel and ≥ 0.995 at τ 0.005, thresholds taken from the measured replays.
+- A replay is the per-checkpoint gate because single CUDA runs differ across seeds far more (F 0.899–0.971 at
+  τ 0.005, AB-R-1276).
+- `quick` replays the dress at 1024, about 6 min. It reproduces P3's replay exactly: the same vertex counts at both
+  stages, and the same F and chamfer. `full` adds the shoes, example 6 and the 1536 stage.
+- The skirt, top and hair have no noise goldens; they are covered only by seed-variance bands.
+
+**Not done yet, for when the training materials land:**
+- **Judging a fine-tuned checkpoint.** It needs goldens made from itself. `launch.sh` forwards `D3D_WEIGHTS_REPO` /
+  `D3D_WEIGHTS_REV` to the oracle job, which swaps the denoiser download only; re-sync the script with
+  `./launch.sh inputs` first. Untried: no fine-tuned checkpoint exists yet.
+- **Weights out.** Nothing saves trained weights, merges LoRA into the base weights, or exports upstream's layout.
+- **No data loader, schedule or real training loop.** `--mode step` is a probe on one shape.
 
 ## Differences from upstream
 
