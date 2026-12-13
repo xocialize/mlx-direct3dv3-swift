@@ -88,12 +88,17 @@ swift build -c release
   one after another. The peak is the denoiser's first CFG step at the cap; the CPU mesh stage stays near
   1.3 GB of heap. A garment well under the cap peaks lower: the shoes at 1024 rose 8.1 GB. Raising
   `maxTokens` scales the declared activation linearly; that scaling is unmeasured.
-- **After evict,** MLX active and cache return to 0 and live heap allocations to tens of MB, but the process
-  can keep 13-20 GB resident. That memory is libmalloc's large-allocation cache: the CPU mesh stage frees about
-  150 large blocks, and libmalloc keeps them resident and dirty, where phys_footprint and the engine count them.
-  It is not Metal (an earlier version of this README said so; corrected in AB-R-1277). Setting
-  `MallocLargeCache=0` in the host's environment (an app can use `LSEnvironment`) brought idle phys after a
-  refine from 13 GB to 331 MB, with identical geometry. `malloc_zone_pressure_relief` does not release it.
+- **After evict,** MLX active and cache return to 0. Up to v0.3.0 the process could still keep 13-25 GB
+  resident: libmalloc's large-allocation cache, holding the blocks the CPU mesh stage freed, resident and dirty,
+  where phys_footprint and the engine count them (not Metal; corrected in AB-R-1277). Since v0.3.1 marching cubes,
+  hole fill and the simplifier keep their large temporaries in mmap memory (`MappedBuffer`, sorted by a stable
+  radix sort), which goes back to the system when freed. At the token cap, after evict went from 19.74 to 2.32 GB
+  at res512 and from 25.65 to 3.89 GB at res1024, with byte-identical meshes; peak above prepare went from 25.73
+  to 21.50 GB at res1024 (AB-T-0756). What is left (2-3.3 GB) is still libmalloc's cache; a host that wants it
+  back too can set `MallocLargeCache=0` in its environment (an app can use `LSEnvironment`).
+- **Diagnostics:** `D3D_FOOTPRINT=1` prints phys_footprint after each mesh step; `D3D_DUMP_MC=<dir>` writes the
+  marching-cubes input of each stage, and `d3d-gate --mode replay --mc-in <file>` reruns the CPU tail from it
+  without the model.
 
 **P4 results (task AB-T-0756):**
 - **Engine path matches the direct path:** an engine-driven run writes the same mesh as `d3d-gate`, byte for byte, for the
