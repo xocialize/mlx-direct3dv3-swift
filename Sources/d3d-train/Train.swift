@@ -28,10 +28,17 @@ struct GoldenSample {
 
     init(_ name: String, dtype: DType) throws {
         let dir = URL(fileURLWithPath: goldenRoot).appending(path: name).appending(path: "golden_st")
+        try self.init(name: name,
+                      coords: try loadArrays(url: dir.appending(path: "s1024_patches.safetensors"))["coords"]!.asType(.int32),
+                      x0: try loadArrays(url: dir.appending(path: "s1024_final.safetensors"))["latents"]!.asType(dtype),
+                      cond: try loadArrays(url: dir.appending(path: "s1024_context.safetensors"))["context"]!.asType(dtype))
+    }
+
+    init(name: String, coords: MLXArray, x0: MLXArray, cond: MLXArray) throws {
         self.name = name
-        coords = try loadArrays(url: dir.appending(path: "s1024_patches.safetensors"))["coords"]!.asType(.int32)
-        x0 = try loadArrays(url: dir.appending(path: "s1024_final.safetensors"))["latents"]!.asType(dtype)
-        cond = try loadArrays(url: dir.appending(path: "s1024_context.safetensors"))["context"]!.asType(dtype)
+        self.coords = coords
+        self.x0 = x0
+        self.cond = cond
         eval(coords, x0, cond)
         let host = coords.asArray(Int32.self), n = coords.dim(0)
         orders = (1 ... 3).map { axis in
@@ -116,13 +123,14 @@ func trainLoop() throws {
     let lr = Float(arg("lr", rank > 0 ? "1e-4" : "1e-5"))!
     let drop = Float(arg("drop", "0.1"))!
     let evalEvery = Int(arg("eval-every", "10"))!
-    let trainNames = arg("train", "G_dress_1024,G_trellis2_shoes_1024").split(separator: ",").map(String.init)
-    let holdNames = arg("holdout", "G_ex6_1024").split(separator: ",").filter { !$0.isEmpty }.map(String.init)
+    let trainNames = nameList(arg("train", "G_dress_1024,G_trellis2_shoes_1024"))
+    let holdNames = nameList(arg("holdout", "G_ex6_1024"))
+    let condKind = arg("cond", "rgb")
     let out = URL(fileURLWithPath: arg("out", "/Volumes/DEV_VOL1/Models/direct3dv3-p5-export/trained"))
 
     let (_, model) = try loadDenoiser(stageDir: base.appending(path: "shape_transformers_1024"), dtype: dtype)
-    let train = try trainNames.map { try GoldenSample($0, dtype: dtype) }
-    let hold = try holdNames.map { try GoldenSample($0, dtype: dtype) }
+    let train = try trainNames.map { try GoldenSample.named($0, cond: condKind, dtype: dtype) }
+    let hold = try holdNames.map { try GoldenSample.named($0, cond: condKind, dtype: dtype) }
     if rank > 0 { applyLoRA(model, rank: rank, alpha: Float(rank)) }
     let opt = AdamW(learningRate: lr, weightDecay: 0.0)
     log(String(format: "train: %@, %@, lr %.0e, %d steps of %d tokens, drop %.2f, t ~ U(0,1); train %@; held out %@",
@@ -132,11 +140,12 @@ func trainLoop() throws {
     // Fixed evaluation batches: one slab per golden, fixed noise, t 0.05 (most headroom) and 0.5; no condition drop.
     struct EvalBatch { let name: String; let index: MLXArray; let x0: MLXArray; let cond: MLXArray; let noise: MLXArray
                        let windows: (WindowPartition, WindowPartition) }
-    let evalBatches: [EvalBatch] = (train + hold).enumerated().map { i, s in
+    let evalTrain = Array(train.prefix(Int(arg("eval-train", "\(train.count)"))!))
+    let evalBatches: [EvalBatch] = (evalTrain + hold).enumerated().map { i, s in
         let (idx, x) = s.slab(min(tokens, 8000), axis: 0, start: s.count / 3)
         let nz = MLXRandom.normal(x.shape, key: MLXRandom.key(UInt64(500 + i))).asType(dtype)
         eval(nz)
-        return EvalBatch(name: s.name + (i >= train.count ? " (held out)" : ""), index: idx, x0: x, cond: s.cond, noise: nz,
+        return EvalBatch(name: s.name + (i >= evalTrain.count ? " (held out)" : ""), index: idx, x0: x, cond: s.cond, noise: nz,
                          windows: SparseDiT.partitions(index: idx, config: model.config))
     }
     func evaluate(_ label: String) {

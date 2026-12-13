@@ -565,6 +565,10 @@ case "export-check":
     catch { log("error: \(error)"); exit(1) }
 case "train":
     do { try trainLoop() } catch { log("error: \(error)"); exit(1) }
+case "context":
+    do { try contextMode() } catch { log("error: \(error)"); exit(1) }
+case "sanity":
+    do { try sanityMode() } catch { log("error: \(error)"); exit(1) }
 default:
     log("unknown mode \(mode)"); exit(2)
 }

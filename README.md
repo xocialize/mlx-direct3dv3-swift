@@ -243,6 +243,67 @@ MLX peaks. Single runs on a shared Mac, not timing receipts.
 - **Real data and recipe.** SDF targets from watertight garment meshes (truncation and sign convention unknown), the t
   distribution, the drop rate, a schedule.
 
+## Garment training samples from VRoid avatars (`Tools/garments`)
+
+Turns rigged VRM avatars into training samples: one per garment, with its shell targets in the 1024 stage's token
+layout and its picture. Scripts only; no meshes, renders or avatars are in this repo. Respect each avatar's own
+licence: the pilot used only VRMs whose terms allow modification.
+
+**1. Extract** (`vroid_garments_blender.py`, Blender 5, headless, with the VRM add-on enabled):
+```
+Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024]
+```
+- Imports each VRM in its rest pose, without the MToon outline modifiers.
+- VRoid keeps garments as material slots on the `Body` mesh: `*_Tops_NN_CLOTH`, `*_Bottoms_NN_CLOTH`,
+  `*_Onepiece_NN_CLOTH`. Each found category becomes its own mesh.
+- Renders it alone from the front at 1024 px with a transparent background (`render.png`), and writes a multilayer
+  EXR with the normal pass (`render.exr`).
+- `garment.npz`: Blender-world vertices, triangles, per-corner UVs, material per triangle, each slot's alpha mask, and
+  the camera.
+- **Slot names don't reliably name the garment.** A "tops" slot can hold a whole dress, and a "onepiece" slot can be
+  just arm warmers. Filter by size and silhouette, not by name.
+
+**2. Build targets** (`garment_samples.py build OUT_DIR [--shard i/n] [--only NAME] [--force]`):
+- Cuts away the parts the texture's alpha mask hides (VRoid draws frills and hems with alpha, at cutoff 0.5).
+- Moves the mesh to the pipeline's frame, yUpFront (Blender (x, y, z) to (x, z, -y)), and normalises it as the
+  pipeline does: centred, largest extent 1.9, times 0.5.
+- **Shell targets:** `clamp(K * (udf - h) * (V - 1), -1, 1)`, where udf is the unsigned distance to the garment
+  surface, h = 1/512 of the unit cube (2 voxels at 1024), and **K = 0.5**. Tokens are the patches whose cubes cross
+  the surface, dilated as the inference voxelizer dilates them.
+  - K comes from rebuilding CUDA's own final latents from its decoded mesh (`garment_samples.py gate-golden`):
+    on the dress golden, K = 0.5 gives MSE 0.0055 at 512 and 0.0051 at 1024, sign agreement 0.999.
+  - h comes from the dress golden: its shells are about 2 voxels thick at 1024 (63% of runs saturate) and about
+    1 voxel at 512.
+- Checks per garment:
+  - the kept surface points' silhouette against the render's alpha (IoU, precision, recall);
+  - marching cubes on the 512 targets gives the garment back (F at h + 1 voxel).
+- Writes `sample.safetensors` (`s512_coords`, `s512_x0`, `s1024_coords`, `s1024_x0`), `sample.json` (the checks), a
+  normal map in the model's convention (`normal.png`: OpenGL camera space, colour (n + 1) / 2), and `shell.glb`.
+
+**3. Encode and train** (`d3d-train`):
+- `--mode context --garments ROOT`: DINOv3 contexts for `render.png` and `normal.png`
+  (`context_rgb.safetensors`, `context_normal.safetensors`), with inference's preprocessing.
+- `--mode sanity --garments ROOT --names ... --cond rgb|normal [--noises N]`: x0 loss with the sample's own image,
+  no image, another sample's image, the target mirrored and the target turned 180°, plus the shell bias at t 0.3.
+- `--mode train --garments ROOT --train @list --holdout @list --cond rgb|normal [--eval-train N]`: the training
+  loop on garment samples.
+
+**Pilot results (AB-R-1280), 94 garments from 50 avatars:**
+- The alpha cut raises the median silhouette IoU from 0.943 to 0.976. Marching cubes gives every garment back
+  (F ≥ 0.971). 84 of 94 pass a size and silhouette filter.
+- **The targets are faceted.** VRoid garments are low-poly, and the renders shade them smooth. Subdividing before
+  building targets is not done yet.
+- **Garment images make the released model's prediction worse at the 1024 stage**: 6–9% at t 0.3 against no image,
+  in every run, even with an exact orthographic normal render of the true shell. The cause is a hypothesis: the
+  synthetic, faceted, open-shell targets.
+- On upstream's example 6 our normal convention is read correctly and the palette doesn't matter. That test can't
+  rank normal maps against RGB, because its target came from a run conditioned on the normal map.
+- A rank-16 LoRA, 300 steps on 76 garments, halves the held-out loss at t 0.5. It is mostly a shape prior: another
+  garment's image works about as well as the right one.
+
+**4. Judge** (`judge_garment.py SAMPLE_DIR MESH.glb ...`): Chamfer, F at 2 and 4 voxels and the front-view normal
+error against the true shell, after a bounding-box alignment.
+
 ## Differences from upstream
 
 - **Attention:** MLX's fused attention in place of flash-attn varlen, one call per window. MLX takes head_dim 96 (the
