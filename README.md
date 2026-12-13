@@ -168,7 +168,17 @@ MLX peaks. Single runs on a shared Mac, not timing receipts.
 - The full fine-tune holds 11.6 GB between steps: bf16 weights, bf16 AdamW moments and the gradients. LoRA
   peaks 7.2 to 12.6 GB lower; about 8.6 GB of that is optimizer state and gradients it doesn't keep.
 - LoRA steps were 1.4 to 8.7 s slower at every size (single runs). The cause wasn't measured.
-- fp32 master weights were not measured.
+- **A bf16 full fine-tune does not train.** After one AdamW step at lr 1e-5 (`--mode train --lora 0`), 84% of the
+  update had rounded away: 15.6% of the weights changed, and each change was a whole bf16 step, larger than the update
+  meant. Every fixed evaluation loss got worse; the dress at t 0.5 went from 0.0032 to 0.0061. The bf16 full fine-tune
+  rows above therefore measure memory and time only. A real full fine-tune needs fp32 weights. Measured with `--dtype fp32`:
+  - 22.9 GB held between steps;
+  - 16k tokens: 33.9 GB MLX peak (36.6 GB phys), about 14 s per step;
+  - 32k tokens: 47.1 GB MLX peak (50.7 GB phys), about 34 s per step.
+
+  A whole garment in one fp32 step was not attempted: crop to about 32k tokens.
+- **LoRA trains in bf16.** The adapters are fp32, so 42% of their elements changed on the first update (B starts at
+  zero), and 70% of the merged weight change survives bf16 rounding.
 
 **MLX traps found on the way** (all in the code comments):
 - **TF32.** MLX runs fp32 matmuls as TF32 by default (`MLX_ENABLE_TF32=1`), giving about 1e-3 relative error. That
@@ -193,12 +203,40 @@ MLX peaks. Single runs on a shared Mac, not timing receipts.
   - Example 6's s512 F is 0.9909, close to the 0.99 gate.
 - The skirt, top and hair have no noise goldens; they are covered only by seed-variance bands.
 
+**Weights out** (`Export.swift`, `exportDenoiser`):
+- Writes a snapshot-shaped folder: `shape_transformers_1024/{config.json, model.safetensors}`, the other stages
+  symlinked to the base, `model_index.json` and `LICENSE` copied. `--weights`, the engine package and the oracle job
+  load it unchanged. It refuses to write inside a Hugging Face snapshot.
+- Keys go back to upstream's names, and tensors are fp32 with the release's keys, shapes and dtypes, or nothing is written.
+- **LoRA is merged against the base file's own fp32 tensors**, so every tensor the adapter doesn't touch is copied bit
+  for bit. The adapter is also saved on its own (`adapter.safetensors`, `adapter.json` with rank, base revision and
+  the merge report).
+- **`d3d-train --mode export-check`:**
+  - Exporting the unchanged model is bit-exact (664 of 664 tensors).
+  - Its regression replay gives a byte-identical GLB.
+  - With a non-zero adapter, the merged model's prediction matches the adapter model's to 4.4e-7.
+
+**Training loop** (`d3d-train --mode train`):
+- Contiguous slab crops of the oracle goldens' 1024 tokens, with CUDA's final latents as targets. Assumed: t ~ U(0, 1),
+  the image dropped 10% of the time.
+- It tracks one fixed (noise, t) batch per golden, with ex6 held out, then exports.
+- These targets are CUDA's own samples, so a run is a mechanics test, not a fine-tune that teaches anything.
+- 60 LoRA steps at 16k tokens took 613 s at a 10.8 GB MLX peak. The fixed-batch losses moved a little and noisily:
+  shoes at t 0.05 went from 0.0528 to 0.0427, and the held-out ex6 from 0.0686 to 0.0653.
+- **Judged by `Tools/regression.sh full1024 --weights <export>`:** the 512 stage is untouched and replays identically.
+  The 1024 stage fails every one-voxel gate (F 0.80 to 0.92), while F at τ 0.005 stays at 0.994 or better.
+  - The image-free prediction moved most, with cos 0.962 against 0.993 for the conditioned one. That fits training
+    with a guessed 10% image drop.
+  - So the gates see even a short fine-tune on the model's own outputs. A real fine-tune must be judged against goldens
+    made from itself.
+
 **Not done yet, for when the training materials land:**
-- **Judging a fine-tuned checkpoint.** It needs goldens made from itself. `launch.sh` forwards `D3D_WEIGHTS_REPO` /
-  `D3D_WEIGHTS_REV` to the oracle job, which swaps the denoiser download only; re-sync the script with
-  `./launch.sh inputs` first. Untried: no fine-tuned checkpoint exists yet.
-- **Weights out.** Nothing saves trained weights, merges LoRA into the base weights, or exports upstream's layout.
-- **No data loader, schedule or real training loop.** `--mode step` is a probe on one shape.
+- **Goldens from a fine-tuned checkpoint.** Replays against the released goldens measure drift from base, not quality.
+  `launch.sh` forwards `D3D_WEIGHTS_REPO` / `D3D_WEIGHTS_REV` to the oracle job, which swaps the denoiser download only;
+  re-sync the script with `./launch.sh inputs` first.
+  - Doing this means uploading a checkpoint to Hugging Face and paying for a job: untried.
+- **Real data and recipe.** SDF targets from watertight garment meshes (truncation and sign convention unknown), the t
+  distribution, the drop rate, a schedule.
 
 ## Differences from upstream
 

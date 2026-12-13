@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Direct3D-V3 regression suite (P5, AB-T-0756): golden replays of CUDA oracle runs, gated on mesh agreement.
 #
-#   Tools/regression.sh [quick|full] [--weights <Direct3D-V3 snapshot>] [--goldens <oracle evidence dir>]
+#   Tools/regression.sh [quick|full1024|full] [--weights <Direct3D-V3 snapshot>] [--goldens <oracle evidence dir>]
 #                       [--images <DEV/Direct3DV3Oracle/out>] [--max-gb 40]
 #
 # A replay feeds the Swift port the oracle's own noise draws and stage inputs, so it follows the same trajectory up
@@ -21,7 +21,8 @@
 #   dress   G_dress_1024           example dress, 512 -> 1024         quick + full   (~5 min)
 #   shoes   G_trellis2_shoes_1024  TRELLIS.2 coarse shoe, 512 -> 1024  full           (~5 min)
 #   ex6     G_ex6_1024             upstream example 6, 512 -> 1024     full           (~5 min)
-#   d1536   G_trellis2_dress_1536  TRELLIS.2 dress, 1536 stage only    full           (~32 min, ~31 GB)
+#   d1536   G_trellis2_dress_1536  TRELLIS.2 dress, 1536 stage only    full           (~34 min, ~31 GB)
+# full1024 is full without the 1536 stage (for a checkpoint that only changes the 1024 denoiser).
 # The skirt, top and hair have no noise goldens: they are covered by CUDA seed-variance bands only (AB-R-1275).
 
 set -u
@@ -76,11 +77,11 @@ replay() {   # replay <label> <golden> <resolution> <start stage>
 echo "Direct3D-V3 regression ($tier): weights $weights"
 forward dress G_dress_1024 1024
 replay dress G_dress_1024 1024 512
-if [[ $tier == full ]]; then
+if [[ $tier == full || $tier == full1024 ]]; then
   forward shoes G_trellis2_shoes_1024 1024
   replay shoes G_trellis2_shoes_1024 1024 512
   replay ex6 G_ex6_1024 1024 512
-  replay d1536 G_trellis2_dress_1536 1536 1536
 fi
+[[ $tier == full ]] && replay d1536 G_trellis2_dress_1536 1536 1536
 echo "logs: $out"
 if (( failures == 0 )); then echo "REGRESSION PASSED"; else echo "REGRESSION FAILED ($failures)"; exit 1; fi

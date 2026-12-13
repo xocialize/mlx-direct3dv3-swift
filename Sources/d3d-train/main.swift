@@ -560,6 +560,11 @@ case "gradcheck":
     exit(ok ? 0 : 1)
 case "step":
     do { try stepProbe() } catch { log("error: \(error)"); exit(1) }
+case "export-check":
+    do { let ok = try exportCheck(); log(ok ? "EXPORT CHECK PASSED" : "EXPORT CHECK FAILED"); exit(ok ? 0 : 1) }
+    catch { log("error: \(error)"); exit(1) }
+case "train":
+    do { try trainLoop() } catch { log("error: \(error)"); exit(1) }
 default:
     log("unknown mode \(mode)"); exit(2)
 }
