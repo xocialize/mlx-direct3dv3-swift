@@ -3,6 +3,7 @@
 Run headless with the VRM Add-on for Blender installed as a user extension (so not with --factory-startup):
 
     Blender -b -noaudio --python-exit-code 1 -P vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024] [--subdivide N]
+        [--views N]
 
 LIST.json is a list of {"id": ..., "vrm": path}. For each garment it writes OUT_DIR/<id>_<category>/:
 
@@ -16,9 +17,20 @@ garment before it is rendered and exported. VRoid garments are low-poly and thei
 raw mesh's facets are not what the picture shows; with the modifier the render and the exported mesh are the same
 smooth surface. UVs are smoothed with the boundaries kept, so the alpha cut lands where the texture puts it.
 
+--views N also renders N condition views per garment into cond/ the way TRELLIS.2's data_toolkit/render_cond.py
+does: camera directions on a Hammersley sphere with a random offset (seeded from the garment's name), a field of
+view drawn between 10 and 70 degrees, the camera at the radius where the unit cube fills it, looking at the centre
+with +Z up, 32 mm sensor. The unit cube is the bounding box of the alpha-cut garment when cut_bbox.json is in the
+folder (garment_samples.py cutmesh writes it; run that first), else of the whole garment mesh. Some garments hide
+most of their mesh with alpha, and framing on the whole mesh leaves them a few percent of the picture. cond/transforms.json has upstream's layout (aabb, scale, offset, frames with file_path,
+camera_angle_x and transform_matrix in the normalised scene: centred, largest extent 1). Unlike upstream, the
+garment keeps its MToon materials and this script's light, so the views look like the front render. A folder that
+already has garment.npz gets only the missing views.
+
 The mesh and the render come from the same scene, so the pair agrees by construction; garment_samples.py checks it
 again by projecting the mesh through the camera against the render's alpha.
 """
+import hashlib
 import json
 import math
 import os
@@ -169,6 +181,93 @@ def export_garment(ob, cam, out):
     bpy.data.meshes.remove(me)
 
 
+def sphere_hammersley(n, num, offset):
+    """TRELLIS.2 data_toolkit/utils.py sphere_hammersley_sequence: (yaw, pitch) of view n of num."""
+    def radical_inverse(base, k):
+        val, inv = 0.0, 1.0 / base
+        f = inv
+        while k > 0:
+            val += (k % base) * f
+            k //= base
+            f *= inv
+        return val
+    u, v = n / num, radical_inverse(2, n)
+    u += offset[0] / num
+    v += offset[1]
+    u = 2 * u if u < 0.25 else 2 / 3 * u + 1 / 3
+    return v * 2 * math.pi, math.acos(1 - 2 * u) - math.pi / 2
+
+
+def cond_views(num, rng):
+    """TRELLIS.2 data_toolkit/render_cond.py _render_cond: yaw, pitch, radius, fov per view."""
+    offset = (rng.random(), rng.random())
+    fov_min, fov_max = 10, 70
+    r_min = math.sqrt(3) / 2 / math.sin(fov_max / 360 * math.pi)
+    r_max = math.sqrt(3) / 2 / math.sin(fov_min / 360 * math.pi)
+    views = []
+    for i in range(num):
+        yaw, pitch = sphere_hammersley(i, num, offset)
+        k = rng.uniform(1 / r_max ** 2, 1 / r_min ** 2)
+        r = 1 / math.sqrt(k)
+        views.append(dict(yaw=yaw, pitch=pitch, radius=r, fov=2 * math.asin(math.sqrt(3) / 2 / r)))
+    return views
+
+
+def save_png(sc, path):
+    rr = bpy.data.images['Render Result']
+    ims = sc.render.image_settings
+    if hasattr(ims, 'media_type'):
+        ims.media_type = 'IMAGE'
+    ims.file_format = 'PNG'
+    ims.color_mode = 'RGBA'
+    ims.color_depth = '8'
+    rr.save_render(path, scene=sc)
+
+
+def render_views(sc, cam, g, out, num):
+    """Condition views in TRELLIS.2's renders_cond layout (see the module docstring)."""
+    bbox_path = os.path.join(out, 'cut_bbox.json')
+    if os.path.exists(bbox_path):                      # the alpha-cut garment (garment_samples.py cutmesh)
+        bb = json.load(open(bbox_path))
+        lo, hi = np.array(bb['lo']), np.array(bb['hi'])
+    else:
+        em = evaluated_mesh(g)
+        pts = np.array([g.matrix_world @ v.co for v in em.vertices])
+        bpy.data.meshes.remove(em)
+        lo, hi = pts.min(0), pts.max(0)
+    centre, scale = (lo + hi) / 2, 1.0 / float((hi - lo).max())
+    saved = (cam.location.copy(), cam.rotation_euler.copy(), cam.data.lens, cam.data.sensor_width,
+             cam.data.sensor_height, cam.data.sensor_fit, cam.data.shift_x, cam.data.shift_y, cam.data.type)
+    cam.data.type = 'PERSP'
+    cam.data.sensor_width = cam.data.sensor_height = 32
+    cam.data.sensor_fit = 'AUTO'
+    cam.data.shift_x = cam.data.shift_y = 0.0
+    seed = int(hashlib.sha256(os.path.basename(out).encode()).hexdigest()[:8], 16)
+    views = cond_views(num, np.random.default_rng(seed))
+    cdir = os.path.join(out, 'cond')
+    os.makedirs(cdir, exist_ok=True)
+    frames = []
+    for i, view in enumerate(views):
+        d = np.array([math.cos(view['yaw']) * math.cos(view['pitch']),
+                      math.sin(view['yaw']) * math.cos(view['pitch']), math.sin(view['pitch'])])
+        pos_n = view['radius'] * d                                      # in the normalised scene
+        cam.location = Vector((centre + pos_n / scale).tolist())
+        cam.rotation_euler = Vector((-d).tolist()).to_track_quat('-Z', 'Y').to_euler()
+        cam.data.lens = 16 / math.tan(view['fov'] / 2)
+        bpy.context.view_layer.update()
+        bpy.ops.render.render()
+        save_png(sc, os.path.join(cdir, f'{i:03d}.png'))
+        R = np.array(cam.matrix_world.to_3x3())
+        M = np.eye(4)
+        M[:3, :3], M[:3, 3] = R, pos_n
+        frames.append(dict(file_path=f'{i:03d}.png', camera_angle_x=view['fov'], transform_matrix=M.tolist()))
+    with open(os.path.join(cdir, 'transforms.json'), 'w') as f:
+        json.dump(dict(aabb=[[-0.5] * 3, [0.5] * 3], scale=scale, offset=(-centre * scale).tolist(), frames=frames),
+                  f, indent=1)
+    (cam.location, cam.rotation_euler, cam.data.lens, cam.data.sensor_width, cam.data.sensor_height,
+     cam.data.sensor_fit, cam.data.shift_x, cam.data.shift_y, cam.data.type) = saved
+
+
 def render(sc, out):
     bpy.ops.render.render()
     rr = bpy.data.images['Render Result']
@@ -188,7 +287,7 @@ def render(sc, out):
     rr.save_render(os.path.join(out, 'render.exr'), scene=sc)
 
 
-def process(item, out_root, res, subdiv=0):
+def process(item, out_root, res, subdiv=0, views=0):
     clear_scene()
     bpy.ops.import_scene.vrm(filepath=item['vrm'], **IMPORT_KW)
     arm = next(o for o in bpy.data.objects if o.type == 'ARMATURE')
@@ -207,7 +306,9 @@ def process(item, out_root, res, subdiv=0):
                 continue
             name = f"{item['id']}_{cat}"
             out = os.path.join(out_root, name)
-            if os.path.exists(os.path.join(out, 'garment.npz')):
+            have = os.path.exists(os.path.join(out, 'garment.npz'))
+            need_views = views > 0 and not os.path.exists(os.path.join(out, 'cond', 'transforms.json'))
+            if have and not need_views:
                 done.append(name)
                 continue
             os.makedirs(out, exist_ok=True)
@@ -217,12 +318,15 @@ def process(item, out_root, res, subdiv=0):
             for x in bpy.data.objects:
                 if x.type == 'MESH':
                     x.hide_render = x is not g
-            em = evaluated_mesh(g)
-            pts = np.array([g.matrix_world @ v.co for v in em.vertices])
-            bpy.data.meshes.remove(em)
-            frame_front(cam, pts)
-            render(sc, out)
-            export_garment(g, cam, out)
+            if not have:
+                em = evaluated_mesh(g)
+                pts = np.array([g.matrix_world @ v.co for v in em.vertices])
+                bpy.data.meshes.remove(em)
+                frame_front(cam, pts)
+                render(sc, out)
+                export_garment(g, cam, out)
+            if need_views:
+                render_views(sc, cam, g, out, views)
             bpy.data.objects.remove(g, do_unlink=True)
             done.append(name)
     return done
@@ -234,10 +338,11 @@ def main():
     out_root = argv[1]
     res = int(argv[argv.index('--res') + 1]) if '--res' in argv else 1024
     subdiv = int(argv[argv.index('--subdivide') + 1]) if '--subdivide' in argv else 0
+    views = int(argv[argv.index('--views') + 1]) if '--views' in argv else 0
     log = open(os.path.join(out_root, '_blender.tsv'), 'a')
     for item in items:
         try:
-            names = process(item, out_root, res, subdiv)
+            names = process(item, out_root, res, subdiv, views)
             log.write(f"{item['id']}\tok\t{','.join(names)}\n")
         except Exception as e:                                              # one bad VRM must not stop the batch
             log.write(f"{item['id']}\tfail\t{type(e).__name__}: {e}\n")

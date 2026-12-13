@@ -2,6 +2,7 @@
 
     python garment_samples.py gate-golden GOLDEN_DIR STAGE        rebuild a golden stage's latents from its own mesh
     python garment_samples.py build GARMENTS_DIR [--only NAME]    one sample per garment folder
+    python garment_samples.py cutmesh GARMENTS_DIR [--only NAME]  the alpha-cut garment as a triangle mesh (cut.glb)
 
 The target encoding (AB-R-1279 follow-up, fitted on the CUDA goldens): at stage V the grid has V samples per axis at
 i / (V - 1) - 0.5 in the unit cube, a token is an 8^3 patch (local index lx * 64 + ly * 8 + lz), and a sample's value
@@ -11,6 +12,14 @@ normalises its input (centred, largest extent 1.9) and then halved.
 A VRoid garment is an open, single-layer surface whose hems and lace are cut out by the texture's alpha. Its target
 is a thin shell around the alpha-kept surface: signed distance = unsigned distance - SHELL_HALF, with SHELL_HALF =
 1/512 of the unit cube (2 voxels at 1024, 1 at 512), the thickness the released model gives the dress golden.
+
+cutmesh writes cut.glb per garment: the garment with the texture's alpha cut into the triangles themselves, for tools
+that take a mesh rather than surface points (TRELLIS.2's O-Voxel dual grid). A triangle whose alpha samples all pass
+is kept, one where none pass is dropped, and a mixed one is split into four (flat, positions and UVs at the edge
+midpoints) up to CUT_DEPTH times, then kept by its centre. Coordinates are glTF's (Y up, facing +Z), so importing it
+into Blender gives back the garment's Blender world coordinates, which is the frame TRELLIS.2's dump_mesh records.
+It also writes cut_bbox.json, the cut mesh's bounding box in Blender world, which vroid_garments_blender.py --views
+frames the condition views on.
 
 build writes per garment: sample.safetensors (s512/s1024 coords [N, 4] int32 and x0 [N, 512] float16), points.npy
 (the alpha-kept surface in Direct3D-V3's frame), normal.png (camera-space normal map, upstream's colours), shell.glb
@@ -75,6 +84,78 @@ def load_garment(path):
     g = {k: z[k] for k in z.files if k != 'meta'}
     g['meta'] = json.loads(bytes(z['meta']).decode())
     return g
+
+
+CUT_DEPTH = 3
+CUT_SAMPLES = np.array([[1 / 3, 1 / 3, 1 / 3], [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8],
+                        [0.45, 0.45, 0.1], [0.1, 0.45, 0.45], [0.45, 0.1, 0.45]])
+
+
+def alpha_at(g, uv, mat):
+    """alpha_kept for explicit UVs [m, 2] and material slots [m]."""
+    keep = np.ones(len(uv), dtype=bool)
+    for m in g['meta']['materials']:
+        slot = m['slot']
+        a = g.get(f'alpha_{slot}')
+        sel = mat == slot
+        if a is None or m['alpha_mode'] == 'OPAQUE' or not sel.any():
+            continue
+        h, w = a.shape
+        px = np.clip((np.mod(uv[sel, 0], 1.0) * w).astype(np.int64), 0, w - 1)
+        py = np.clip((np.mod(uv[sel, 1], 1.0) * h).astype(np.int64), 0, h - 1)
+        keep[sel] = a[py, px] >= m['cutoff'] * 255
+    return keep
+
+
+def cut_mesh(g):
+    """Alpha-cut triangles (see the module docstring): positions [K, 3, 3] in Blender world and their count."""
+    P = g['verts'][g['tris']].astype(np.float64)
+    U = g['uv'].astype(np.float64)
+    M = g['mat'].copy()
+    out = []
+    for depth in range(CUT_DEPTH + 1):
+        ns = len(CUT_SAMPLES)
+        uv = np.einsum('sk,tkc->tsc', CUT_SAMPLES, U).reshape(-1, 2)
+        k = alpha_at(g, uv, np.repeat(M, ns)).reshape(-1, ns)
+        if depth == CUT_DEPTH:
+            out.append(P[k[:, 0]])
+            break
+        full, mixed = k.all(1), k.any(1) & ~k.all(1)
+        out.append(P[full])
+        P, U, M = P[mixed], U[mixed], M[mixed]
+        def split(X):
+            a, b, c = X[:, 0], X[:, 1], X[:, 2]
+            ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+            return np.concatenate([np.stack([a, ab, ca], 1), np.stack([ab, b, bc], 1),
+                                   np.stack([ca, bc, c], 1), np.stack([ab, bc, ca], 1)])
+        P, U, M = split(P), split(U), np.concatenate([M] * 4)
+    return np.concatenate(out)
+
+
+def cutmesh(gdir_root, only=None):
+    import trimesh
+    root = Path(gdir_root)
+    for d in sorted(p for p in root.iterdir() if (p / 'garment.npz').exists()):
+        if only and d.name != only:
+            continue
+        g = load_garment(d / 'garment.npz')
+        T = cut_mesh(g)
+        area = lambda X: 0.5 * np.linalg.norm(np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]), axis=1).sum()
+        full = g['verts'][g['tris']].astype(np.float64)
+        m = trimesh.Trimesh(blender_to_yupfront(T.reshape(-1, 3)), np.arange(len(T) * 3).reshape(-1, 3), process=False)
+        m.merge_vertices()
+        m.export(d / 'cut.glb')
+        info = json.loads((d / 'sample.json').read_text()) if (d / 'sample.json').exists() else {}
+        flat = T.reshape(-1, 3)
+        info['cut_mesh'] = dict(triangles=int(len(m.faces)), vertices=int(len(m.vertices)),
+                                kept_area_fraction=float(area(T) / area(full)))
+        bbox = dict(lo=flat.min(0).tolist(), hi=flat.max(0).tolist())
+        (d / 'cut_bbox.json').write_text(json.dumps(bbox))
+        info['cut_mesh']['bbox_blender'] = bbox
+        if info.get('name'):
+            (d / 'sample.json').write_text(json.dumps(info, indent=1))
+        print(f"{d.name}: cut {len(m.faces)} tris, kept area {info['cut_mesh']['kept_area_fraction']:.3f} "
+              f"(point kept fraction {info.get('kept_fraction', float('nan')):.3f})", flush=True)
 
 
 # ------------------------------------------------------------------ frames
@@ -324,6 +405,8 @@ if __name__ == '__main__':
     cmd = sys.argv[1]
     if cmd == 'gate-golden':
         gate_golden(sys.argv[2], int(sys.argv[3]))
+    elif cmd == 'cutmesh':
+        cutmesh(sys.argv[2], sys.argv[sys.argv.index('--only') + 1] if '--only' in sys.argv else None)
     elif cmd == 'build':
         build(sys.argv[2], sys.argv[sys.argv.index('--only') + 1] if '--only' in sys.argv else None,
               force='--force' in sys.argv, shard=sys.argv[sys.argv.index('--shard') + 1] if '--shard' in sys.argv else None)

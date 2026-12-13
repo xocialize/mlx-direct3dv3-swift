@@ -332,6 +332,17 @@ Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blende
 - A rank-16 LoRA, 300 steps on 76 garments, halves the held-out loss at t 0.5. It is mostly a shape prior: another
   garment's image works about as well as the right one.
 
+**TRELLIS.2 training data** (for fine-tuning the image-to-mesh stage):
+- `vroid_garments_blender.py ... --views 16` renders 16 condition views per garment the way TRELLIS.2's
+  `data_toolkit/render_cond.py` samples cameras (Hammersley directions, field of view 10–70°), with the garment's own
+  toon materials, and writes upstream's `transforms.json`. Run `garment_samples.py cutmesh` first: the views frame
+  on the alpha-cut garment's box (`cut_bbox.json`), because some garments hide most of their mesh with alpha.
+- `garment_samples.py cutmesh OUT_DIR` cuts the texture's alpha into the triangles (split up to three times along
+  the cut), for tools that take a mesh rather than surface points.
+- `trellis2_dataset.py OUT_DIR DATASET_DIR --avatars LIST.json` lays the garments out as data_toolkit does after its
+  mesh and render stages, so upstream's dual-grid and latent stages run on it unchanged. The held-out split groups
+  near-copies: VRoid garments are often one template mesh with another texture.
+
 **4. Judge** (`judge_garment.py SAMPLE_DIR MESH.glb ...`): Chamfer, F at 2 and 4 voxels and the front-view normal
 error against the true shell, after a bounding-box alignment.
 
