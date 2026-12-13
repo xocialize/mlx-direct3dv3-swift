@@ -175,6 +175,13 @@ case "replay":
     let mcMesh = try sparseMCInfer(latentSDF: sdfIn, latentIndex: coordsIn, voxelSize: Int(meta["stage"]!)!,
                                    patchSize: Int(meta["patch_size"]!)!, mcThreshold: Float(meta["mc_threshold"]!)!)
     log(String(format: "replay MC+fill %.1f s: %d vertices, %d faces", Date().timeIntervalSince(tr), mcMesh.vertexCount, mcMesh.faceCount))
+    let nextStage = Int(arg("then-patches", "0")) ?? 0     // res1024: the next stage voxelizes the full mesh
+    if nextStage > 0 {
+        tr = Date()
+        let (nextCoords, _) = try meshPatches(mcMesh, resolution: nextStage, patchSize: 8, maxTokens: 180_000)
+        D3DMemory.footprintTrace("replay: patches \(nextStage)")
+        log(String(format: "replay patches %d %.1f s: %d tokens", nextStage, Date().timeIntervalSince(tr), nextCoords.count / 4))
+    }
     tr = Date()
     let exported = exportMesh(mcMesh)
     D3DMemory.footprintTrace("replay: exported")
