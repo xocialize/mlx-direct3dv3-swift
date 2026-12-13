@@ -26,15 +26,24 @@ public func loadCoarse(_ url: URL) throws -> TriangleMesh {
 }
 
 /// Positions and triangles of every mesh node of a GLB (node transforms applied), as one triangle soup.
-public func loadCoarse(data: Data) throws -> TriangleMesh {
+/// The bytes come from a caller (an engine request), so every offset, index and count is checked: malformed
+/// input throws `MeshIOError`, it never traps.
+public func loadCoarse(data raw: Data) throws -> TriangleMesh {
+    let data = Data(raw)   // rebase a slice to index 0
     guard data.count >= 20, u32(data, 0) == 0x4654_6C67 else { throw MeshIOError.notGLB }
     var off = 12
     var json: [String: Any] = [:]
     var bin = Data()
     while off + 8 <= data.count {
         let len = u32(data, off), type = u32(data, off + 4)
+        guard len <= data.count - off - 8 else { throw MeshIOError.badChunk("chunk length \(len) runs past the file") }
         let body = data.subdata(in: (off + 8) ..< (off + 8 + len))
-        if type == 0x4E4F_534A { json = (try JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:] }
+        if type == 0x4E4F_534A {
+            guard let j = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                throw MeshIOError.badChunk("JSON chunk")
+            }
+            json = j
+        }
         if type == 0x004E_4942 { bin = body }
         off += 8 + len
     }
@@ -44,16 +53,28 @@ public func loadCoarse(data: Data) throws -> TriangleMesh {
     let nodes = json["nodes"] as? [[String: Any]] ?? []
 
     func accessor(_ i: Int) throws -> (count: Int, comps: Int, read: (Int, Int) -> Double) {
+        guard accessors.indices.contains(i) else { throw MeshIOError.badChunk("accessor \(i) out of range") }
         let a = accessors[i]
         guard let vi = a["bufferView"] as? Int else { throw MeshIOError.unsupported("sparse accessor") }
+        guard views.indices.contains(vi) else { throw MeshIOError.badChunk("bufferView \(vi) out of range") }
         let v = views[vi]
-        let count = a["count"] as! Int
-        let comps = ["SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4][a["type"] as! String] ?? 1
-        let ct = a["componentType"] as! Int
-        let size = [5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4][ct] ?? 4
-        let base = (v["byteOffset"] as? Int ?? 0) + (a["byteOffset"] as? Int ?? 0)
-        let stride = v["byteStride"] as? Int ?? comps * size
+        guard let count = a["count"] as? Int, count >= 0,
+              let type = a["type"] as? String, let comps = ["SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4][type],
+              let ct = a["componentType"] as? Int, let size = [5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4][ct]
+        else { throw MeshIOError.badChunk("accessor \(i) count, type or componentType") }
         if a["normalized"] as? Bool == true { throw MeshIOError.unsupported("normalized accessor") }
+        let viewOffset = v["byteOffset"] as? Int ?? 0, accOffset = a["byteOffset"] as? Int ?? 0
+        let stride = v["byteStride"] as? Int ?? comps * size
+        guard viewOffset >= 0, accOffset >= 0, stride >= comps * size, stride <= 252 else {
+            throw MeshIOError.badChunk("accessor \(i) offsets or stride")
+        }
+        let base = viewOffset + accOffset
+        // The last element's last component must lie inside the binary chunk (overflow-checked).
+        if count > 0 {
+            let (span, o1) = (count - 1).multipliedReportingOverflow(by: stride)
+            let (end, o2) = base.addingReportingOverflow(span)
+            guard !o1, !o2, end <= bin.count - comps * size else { throw MeshIOError.badChunk("accessor \(i) runs past the binary chunk") }
+        }
         let b = bin
         return (count, comps, { e, c in
             let o = base + e * stride + c * size
@@ -70,14 +91,16 @@ public func loadCoarse(data: Data) throws -> TriangleMesh {
         })
     }
 
-    func local(_ n: [String: Any]) -> simd_double4x4 {
-        if let m = n["matrix"] as? [Double], m.count == 16 {
+    func local(_ n: [String: Any]) throws -> simd_double4x4 {
+        if let m = n["matrix"] as? [Double] {
+            guard m.count == 16 else { throw MeshIOError.badChunk("node matrix") }
             return simd_double4x4(columns: (SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]),
                                             SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])))
         }
         let t = n["translation"] as? [Double] ?? [0, 0, 0]
         let r = n["rotation"] as? [Double] ?? [0, 0, 0, 1]
         let s = n["scale"] as? [Double] ?? [1, 1, 1]
+        guard t.count == 3, r.count == 4, s.count == 3 else { throw MeshIOError.badChunk("node transform") }
         let q = simd_quatd(ix: r[0], iy: r[1], iz: r[2], r: r[3])
         var m = simd_double4x4(q)
         m.columns.0 *= s[0]; m.columns.1 *= s[1]; m.columns.2 *= s[2]
@@ -87,32 +110,45 @@ public func loadCoarse(data: Data) throws -> TriangleMesh {
 
     var vertices: [Float] = [], faces: [Int32] = []
     func emit(mesh mi: Int, _ world: simd_double4x4) throws {
+        guard meshes.indices.contains(mi) else { throw MeshIOError.badChunk("mesh \(mi) out of range") }
         for prim in meshes[mi]["primitives"] as? [[String: Any]] ?? [] {
             if (prim["mode"] as? Int ?? 4) != 4 { continue }
             guard let pi = (prim["attributes"] as? [String: Any])?["POSITION"] as? Int else { continue }
             let pos = try accessor(pi)
+            guard pos.comps >= 3 else { throw MeshIOError.badChunk("POSITION is not VEC3") }
+            guard vertices.count / 3 + pos.count <= Int(Int32.max) else { throw MeshIOError.unsupported("too many vertices") }
             let start = Int32(vertices.count / 3)
+            vertices.reserveCapacity(vertices.count + pos.count * 3)
             for e in 0 ..< pos.count {
                 let p = world * SIMD4(pos.read(e, 0), pos.read(e, 1), pos.read(e, 2), 1)
                 vertices += [Float(p.x), Float(p.y), Float(p.z)]
             }
             if let ii = prim["indices"] as? Int {
                 let idx = try accessor(ii)
-                for e in 0 ..< (idx.count / 3) * 3 { faces.append(start + Int32(idx.read(e, 0))) }
+                for e in 0 ..< (idx.count / 3) * 3 {
+                    let k = idx.read(e, 0)
+                    guard k >= 0, k < Double(pos.count) else { throw MeshIOError.badChunk("index \(Int(k)) past \(pos.count) vertices") }
+                    faces.append(start + Int32(k))
+                }
             } else {
                 for e in 0 ..< (pos.count / 3) * 3 { faces.append(start + Int32(e)) }
             }
         }
     }
+    var onPath = Set<Int>()   // a node graph with a cycle is malformed; without this it would recurse forever
     func walk(_ ni: Int, _ parent: simd_double4x4) throws {
+        guard nodes.indices.contains(ni) else { throw MeshIOError.badChunk("node \(ni) out of range") }
+        guard onPath.insert(ni).inserted, onPath.count <= 256 else { throw MeshIOError.badChunk("node graph has a cycle or is too deep") }
+        defer { onPath.remove(ni) }
         let n = nodes[ni]
-        let world = parent * local(n)
+        let world = parent * (try local(n))
         if let mi = n["mesh"] as? Int { try emit(mesh: mi, world) }
         for c in n["children"] as? [Int] ?? [] { try walk(c, world) }
     }
     let scenes = json["scenes"] as? [[String: Any]] ?? []
     if !scenes.isEmpty {
         let si = json["scene"] as? Int ?? 0
+        guard scenes.indices.contains(si) else { throw MeshIOError.badChunk("scene \(si) out of range") }
         for root in scenes[si]["nodes"] as? [Int] ?? [] { try walk(root, matrix_identity_double4x4) }
     } else {
         for mi in 0 ..< meshes.count { try emit(mesh: mi, matrix_identity_double4x4) }

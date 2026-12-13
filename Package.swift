@@ -58,6 +58,7 @@ let package = Package(
             name: "d3d-engine-gate",
             dependencies: [
                 "Direct3DV3", "Direct3DV3Kit",
+                .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXToolKit", package: "mlx-engine-swift"),
                 .product(name: "MLXServeCore", package: "mlx-engine-swift"),
                 .product(name: "MLXServeConformance", package: "mlx-engine-swift"),

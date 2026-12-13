@@ -17,6 +17,16 @@ import MLXServeCore
 import MLXServeConformance
 import Direct3DV3
 import Direct3DV3Kit
+import MLX
+import Darwin
+
+/// Where process memory sits: MLX active / cached / peak, and the malloc heap (in use, free but kept).
+func memBreakdown() -> String {
+    let m = mstats()
+    return String(format: "MLX active %.2f GB, cache %.2f GB, peak %.2f GB | malloc in use %.2f GB, free-kept %.2f GB",
+                  Double(MLX.Memory.activeMemory) / 1e9, Double(MLX.Memory.cacheMemory) / 1e9, Double(MLX.Memory.peakMemory) / 1e9,
+                  Double(m.bytes_used) / 1e9, Double(m.bytes_free) / 1e9)
+}
 
 var failures = 0
 func check(_ name: String, _ passed: Bool, _ note: String = "") {
@@ -123,6 +133,48 @@ func offline() async {
         }
     } catch {
         check("engine registration", false, "\(error)")
+    }
+
+    section("Guide-mesh bytes are caller input: malformed GLB throws, never traps")
+    do {
+        // A small valid GLB: two triangles. Every truncation and a byte flip at every offset must throw or load,
+        // never trap (a trap here kills the gate, which is the failure).
+        let good = glbData(TriangleMesh(vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0], faces: [0, 1, 2, 1, 3, 2]))
+        check("the valid GLB loads", (try? loadCoarse(data: good))?.faceCount == 2)
+        var truncThrew = 0
+        for cut in 0 ..< good.count where (try? loadCoarse(data: good.prefix(cut))) == nil { truncThrew += 1 }
+        check("every truncation throws", truncThrew == good.count, "\(truncThrew)/\(good.count)")
+        var flipped = 0
+        for o in 0 ..< good.count {
+            var d = good; d[o] ^= 0xFF
+            _ = try? loadCoarse(data: d); flipped += 1
+        }
+        check("a byte flip at every offset returns or throws", flipped == good.count, "\(flipped) variants")
+        // Hand-made hostile JSON: index past the vertices, accessor past the binary, a node cycle, a bad chunk length.
+        func glb(json: String, bin: [UInt8]) -> Data {
+            var j = Array(json.utf8); while j.count % 4 != 0 { j.append(0x20) }
+            var b = bin; while b.count % 4 != 0 { b.append(0) }
+            func le(_ v: Int) -> [UInt8] { [UInt8(v & 255), UInt8(v >> 8 & 255), UInt8(v >> 16 & 255), UInt8(v >> 24 & 255)] }
+            return Data([0x67, 0x6C, 0x54, 0x46] + le(2) + le(12 + 8 + j.count + 8 + b.count)
+                        + le(j.count) + le(0x4E4F_534A) + j + le(b.count) + le(0x004E_4942) + b)
+        }
+        let tri: [UInt8] = [Float](arrayLiteral: 0, 0, 0, 1, 0, 0, 0, 1, 0).withUnsafeBytes { Array($0) }
+        let idx9: [UInt8] = [UInt32](arrayLiteral: 0, 1, 9).withUnsafeBytes { Array($0) }
+        let base = #""bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"#
+        let hostile: [(String, Data)] = [
+            ("index past the vertex count", glb(json: "{" + base + #""accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#, bin: tri + idx9)),
+            ("accessor past the binary chunk", glb(json: "{" + base + #""accessors":[{"bufferView":0,"componentType":5126,"count":300,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#, bin: tri)),
+            ("node cycle", glb(json: "{" + base + #""accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0,"children":[1]},{"children":[0]}],"scenes":[{"nodes":[0]}]}"#, bin: tri)),
+            ("accessor index out of range", glb(json: "{" + base + #""accessors":[],"meshes":[{"primitives":[{"attributes":{"POSITION":7}}]}]}"#, bin: tri)),
+            ("wrong-typed count", glb(json: "{" + base + #""accessors":[{"bufferView":0,"componentType":5126,"count":"3","type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#, bin: tri)),
+        ]
+        for (name, d) in hostile {
+            var why = "loaded"
+            do { _ = try loadCoarse(data: d) } catch { why = "\(error)" }
+            check("refuses: \(name)", why != "loaded", why)
+        }
+        var badLen = good; badLen[12] = 0xFF; badLen[13] = 0xFF; badLen[14] = 0xFF
+        check("refuses a chunk length past the file", (try? loadCoarse(data: badLen)) == nil)
     }
 
     section("MAT-1..5 (MaterializationConformance, offline)")
@@ -242,6 +294,7 @@ func e2e() async throws {
     record["run_s"] = runS; record["phys_peak_run_bytes"] = sampler.value
     record["faces"] = r.mesh.faceCount ?? -1; record["vertices"] = r.mesh.vertexCount ?? -1
     record["frame"] = r.frame?.rawValue ?? "nil"
+    print("[mem] after run: \(memBreakdown())"); record["mem_after_run"] = memBreakdown()
     if let out = arg("--out") { try r.mesh.data.write(to: URL(fileURLWithPath: out)); print("[engine] wrote \(out)") }
 
     if let other = arg("--compare") {
@@ -255,6 +308,7 @@ func e2e() async throws {
     await engine.evict(.imageTo3D, package: id)
     print("[engine] evicted; charged now \(gb(await engine.memory.residentBytes)) | phys \(gb(physFootprint()))")
     record["phys_after_evict_bytes"] = physFootprint()
+    print("[mem] after evict: \(memBreakdown())"); record["mem_after_evict"] = memBreakdown()
     if let j = arg("--json") {
         try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys])
             .write(to: URL(fileURLWithPath: j))

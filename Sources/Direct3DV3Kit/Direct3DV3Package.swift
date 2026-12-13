@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import MLX
 import MLXToolKit
 import Direct3DV3
@@ -133,7 +134,16 @@ public final class Direct3DV3Package: ModelPackage {
         let picture = try await rgba(req.image)
         try Task.checkCancellation()
 
-        let mesh = try pipeline(image: picture, coarse: coarse, options: options)
+        // D3D_TRACE=1 prints each stage's progress with MLX and heap memory (diagnostics; off by default).
+        let trace: Direct3DV3Pipeline.Progress? = ProcessInfo.processInfo.environment["D3D_TRACE"] == "1"
+            ? { stage, message in
+                let m = mstats()
+                print(String(format: "[d3d %d] %@ | MLX active %.2f GB, peak %.2f GB | malloc in use %.2f GB",
+                             stage, message, Double(MLX.Memory.activeMemory) / 1e9, Double(MLX.Memory.peakMemory) / 1e9,
+                             Double(m.bytes_used) / 1e9))
+            }
+            : nil
+        let mesh = try pipeline(image: picture, coarse: coarse, options: options, progress: trace)
         try Task.checkCancellation()
         let data = glbData(mesh)
         return ImageTo3DResponse(mesh: Mesh(format: .glb, data: data, vertexCount: mesh.vertexCount,

@@ -82,7 +82,10 @@ public final class Direct3DV3Pipeline {
             MLX.Memory.clearCache()
         }
         if options.isCancelled?() == true { throw CancellationError() }
-        return exportMesh(mesh, targetFaces: options.targetFaces)
+        let t0 = Date()
+        let out = exportMesh(mesh, targetFaces: options.targetFaces)
+        progress?(options.resolution, String(format: "exported %d vertices, %d faces, %.0f s", out.vertexCount, out.faceCount, Date().timeIntervalSince(t0)))
+        return out
     }
 
     func generateStage(_ coarse: TriangleMesh, pixels: MLXArray, stage: Int, options: Direct3DV3Options,
