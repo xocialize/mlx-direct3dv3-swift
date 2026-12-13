@@ -251,7 +251,7 @@ licence: the pilot used only VRMs whose terms allow modification.
 
 **1. Extract** (`vroid_garments_blender.py`, Blender 5, headless, with the VRM add-on enabled):
 ```
-Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024]
+Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024] [--subdivide N]
 ```
 - Imports each VRM in its rest pose, without the MToon outline modifiers.
 - VRoid keeps garments as material slots on the `Body` mesh: `*_Tops_NN_CLOTH`, `*_Bottoms_NN_CLOTH`,
@@ -260,6 +260,10 @@ Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blende
   EXR with the normal pass (`render.exr`).
 - `garment.npz`: Blender-world vertices, triangles, per-corner UVs, material per triangle, each slot's alpha mask, and
   the camera.
+- `--subdivide N` adds a Catmull-Clark Subdivision Surface modifier (N levels, limit surface, smooth shading, UVs
+  smoothed with boundaries kept) before rendering and exporting, so the render and the exported mesh are the same
+  smooth surface. VRoid garments are low-poly and their renders shade them smooth; without it the targets keep the
+  facets the picture doesn't show. Level 2 turns a median 1,600-triangle garment into about 39,000 triangles.
 - **Slot names don't reliably name the garment.** A "tops" slot can hold a whole dress, and a "onepiece" slot can be
   just arm warmers. Filter by size and silhouette, not by name.
 
@@ -291,11 +295,38 @@ Blender -b -noaudio --python-exit-code 1 -P Tools/garments/vroid_garments_blende
 **Pilot results (AB-R-1280), 94 garments from 50 avatars:**
 - The alpha cut raises the median silhouette IoU from 0.943 to 0.976. Marching cubes gives every garment back
   (F ≥ 0.971). 84 of 94 pass a size and silhouette filter.
-- **The targets are faceted.** VRoid garments are low-poly, and the renders shade them smooth. Subdividing before
-  building targets is not done yet.
-- **Garment images make the released model's prediction worse at the 1024 stage**: 6–9% at t 0.3 against no image,
-  in every run, even with an exact orthographic normal render of the true shell. The cause is a hypothesis: the
-  synthetic, faceted, open-shell targets.
+- **The raw targets are faceted.** VRoid garments are low-poly and the renders shade them smooth: the target
+  surface's normals miss the render's normal map by a median 6.0° (90th percentile 14°) across the 94 garments.
+  On those targets, garment images make the released model's prediction worse at the 1024 stage, even an exact
+  orthographic normal render of the true shell: per-run means of 1.1% to 5.5% worse than no image at t 0.3 (6–9% on
+  the three garments of the orthographic test).
+- **Subdivided (`--subdivide 2`), the targets match the render and the model reads the normal map.**
+  - The normal error drops to a median 1.1° (90th percentile 3.4°), better on all 94 garments.
+  - The same 84 garments pass the filter. Outline overlap against the original render rises from a median 0.976 to
+    0.981; the worst garment loses 0.029.
+  - Normal maps, 16 garments, 3 noises each, against no image:
+
+    | Targets | Own image better (t 0.3) | Own image better (t 0.05) | Mean change, t 0.05 / 0.3 / 0.5 |
+    |---|---|---|---|
+    | Faceted | 0 of 16 | 2 of 16 | +3.0% / +4.1% / +5.7% |
+    | Subdivided | 9 of 16 | 12 of 16 | −5.8% / 0.0% / +2.7% |
+
+    t is the clean fraction (`x_t = t · x0 + (1 − t) · ε`), so t 0.05 is the noisiest level, where a model that
+    reads its image gains most. The own image also beats another garment's on 11 of 16 (was 1) and the target
+    turned 180° on 13 of 16 (was 8). Relative to no image, 15 of 16 garments improve over their faceted version at
+    t 0.05.
+  - Still limited. The image doesn't help at t 0.5. At t 0.3 the own image wins on 8 of the 10 other garments but
+    only 1 of the six held-out ones, which were hand-picked; why is not known.
+  - Normal maps against RGB, same 12 garments and noise: normal −6.8 / −1.8 / +0.8%, RGB −0.2 / +0.5 / +1.7%
+    (t 0.05 / 0.3 / 0.5). The refine lane feeds the RGB picture at inference and has no normal predictor (upstream
+    uses Qwen, which is excluded), so conditioning on normal maps needs one.
+  - The no-image loss changes too: mean 0.01186 / 0.00135 / 0.00050 faceted against 0.00965 / 0.00151 / 0.00062
+    subdivided (t 0.05 / 0.3 / 0.5).
+  - The rank-16 LoRA (`garments-lora16-300`) was trained on the faceted targets with RGB and hasn't been retested.
+  - Smoothing in Python first didn't help as much. Normals from PN triangles still jump at the triangle edges, and
+    an interpolating Loop surface overshoots. An approximating Loop surface came closest (a median of about 2° on
+    4 garments), but it moves the outline away from a render of the original mesh. Subdividing in Blender keeps the
+    render and the target the same surface.
 - On upstream's example 6 our normal convention is read correctly and the palette doesn't matter. That test can't
   rank normal maps against RGB, because its target came from a run conditioned on the normal map.
 - A rank-16 LoRA, 300 steps on 76 garments, halves the held-out loss at t 0.5. It is mostly a shape prior: another

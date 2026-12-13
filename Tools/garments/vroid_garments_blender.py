@@ -2,7 +2,7 @@
 
 Run headless with the VRM Add-on for Blender installed as a user extension (so not with --factory-startup):
 
-    Blender -b -noaudio --python-exit-code 1 -P vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024]
+    Blender -b -noaudio --python-exit-code 1 -P vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024] [--subdivide N]
 
 LIST.json is a list of {"id": ..., "vrm": path}. For each garment it writes OUT_DIR/<id>_<category>/:
 
@@ -10,6 +10,11 @@ LIST.json is a list of {"id": ..., "vrm": path}. For each garment it writes OUT_
 - render.exr       the same render as multilayer OpenEXR (Combined + world-space Normal pass), for the normal map
 - garment.npz      the evaluated garment mesh in the REST pose, in Blender world coordinates, with per-corner UVs, the
                    material of each triangle, each material's alpha channel and cutoff, and the camera
+
+--subdivide N adds a Catmull-Clark Subdivision Surface modifier (N levels, limit surface, smooth shading) to each
+garment before it is rendered and exported. VRoid garments are low-poly and their renders shade them smooth, so the
+raw mesh's facets are not what the picture shows; with the modifier the render and the exported mesh are the same
+smooth surface. UVs are smoothed with the boundaries kept, so the alpha cut lands where the texture puts it.
 
 The mesh and the render come from the same scene, so the pair agrees by construction; garment_samples.py checks it
 again by projecting the mesh through the camera against the render's alpha.
@@ -110,8 +115,25 @@ def alpha_channel(img):
     return (px.reshape(h, w, 4)[..., 3] * 255 + 0.5).astype(np.uint8)
 
 
+def subdivide(ob, levels):
+    for poly in ob.data.polygons:
+        poly.use_smooth = True
+    md = ob.modifiers.new('Subdivision', 'SUBSURF')
+    md.levels = md.render_levels = levels
+    md.subdivision_type = 'CATMULL_CLARK'
+    md.use_limit_surface = True
+    md.uv_smooth = 'PRESERVE_BOUNDARIES'
+    md.boundary_smooth = 'ALL'
+    bpy.context.view_layer.update()
+
+
+def evaluated_mesh(ob):
+    dg = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(ob.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+
+
 def export_garment(ob, cam, out):
-    me = ob.data
+    me = evaluated_mesh(ob)                                             # with the subdivision, if any
     me.calc_loop_triangles()
     nv, nt = len(me.vertices), len(me.loop_triangles)
     co = np.empty(nv * 3, dtype=np.float32)
@@ -144,6 +166,7 @@ def export_garment(ob, cam, out):
                   res=bpy.context.scene.render.resolution_x)
     np.savez_compressed(os.path.join(out, 'garment.npz'), **arrays,
                         meta=np.frombuffer(json.dumps(dict(materials=mats, camera=camera)).encode(), dtype=np.uint8))
+    bpy.data.meshes.remove(me)
 
 
 def render(sc, out):
@@ -165,7 +188,7 @@ def render(sc, out):
     rr.save_render(os.path.join(out, 'render.exr'), scene=sc)
 
 
-def process(item, out_root, res):
+def process(item, out_root, res, subdiv=0):
     clear_scene()
     bpy.ops.import_scene.vrm(filepath=item['vrm'], **IMPORT_KW)
     arm = next(o for o in bpy.data.objects if o.type == 'ARMATURE')
@@ -189,10 +212,14 @@ def process(item, out_root, res):
                 continue
             os.makedirs(out, exist_ok=True)
             g = garment_object(o, idx, name)
+            if subdiv:
+                subdivide(g, subdiv)
             for x in bpy.data.objects:
                 if x.type == 'MESH':
                     x.hide_render = x is not g
-            pts = np.array([g.matrix_world @ v.co for v in g.data.vertices])
+            em = evaluated_mesh(g)
+            pts = np.array([g.matrix_world @ v.co for v in em.vertices])
+            bpy.data.meshes.remove(em)
             frame_front(cam, pts)
             render(sc, out)
             export_garment(g, cam, out)
@@ -206,10 +233,11 @@ def main():
     items = json.load(open(argv[0]))
     out_root = argv[1]
     res = int(argv[argv.index('--res') + 1]) if '--res' in argv else 1024
+    subdiv = int(argv[argv.index('--subdivide') + 1]) if '--subdivide' in argv else 0
     log = open(os.path.join(out_root, '_blender.tsv'), 'a')
     for item in items:
         try:
-            names = process(item, out_root, res)
+            names = process(item, out_root, res, subdiv)
             log.write(f"{item['id']}\tok\t{','.join(names)}\n")
         except Exception as e:                                              # one bad VRM must not stop the batch
             log.write(f"{item['id']}\tfail\t{type(e).__name__}: {e}\n")
