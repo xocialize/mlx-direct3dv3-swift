@@ -103,7 +103,7 @@ swift build -c release
   (395 s, 437,524 faces, frame reported `yUpFront`), then eviction, then Direct3D-V3 res1024 (prepare 2.7 s).
   Front lacing is on the front only, with the lace hem and straps, matching the CUDA chain.
 
-## Training readiness (P5)
+## Training readiness (P5, AB-R-1278)
 
 Upstream has not released its training code. `Training.swift` and `d3d-train` are what the inference code implies,
 kept apart from the gated inference path (inference never sets `D3DTraining.active`).
@@ -187,7 +187,10 @@ MLX peaks. Single runs on a shared Mac, not timing receipts.
 - A replay is the per-checkpoint gate because single CUDA runs differ across seeds far more (F 0.899–0.971 at
   τ 0.005, AB-R-1276).
 - `quick` replays the dress at 1024, about 6 min. It reproduces P3's replay exactly: the same vertex counts at both
-  stages, and the same F and chamfer. `full` adds the shoes, example 6 and the 1536 stage.
+  stages, and the same F and chamfer. `full` adds the shoes, example 6 and the 1536 stage, about 50 min in all
+  (the 1536 stage is 34 min at a 25.4 GB MLX peak).
+  - The full tier passes (AB-R-1278). The shoes and 1536 also give exactly P3's replay scores.
+  - Example 6's s512 F is 0.9909, close to the 0.99 gate.
 - The skirt, top and hair have no noise goldens; they are covered only by seed-variance bands.
 
 **Not done yet, for when the training materials land:**
