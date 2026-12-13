@@ -80,11 +80,15 @@ public struct SimplifyOptions {
 
 /// pyfqmr Simplify.setMesh + simplify_mesh + getMesh. Returns the reduced mesh (vertices cast back to Float).
 public func simplifyMesh(_ mesh: TriangleMesh, targetCount: Int, options o: SimplifyOptions = SimplifyOptions()) -> TriangleMesh {
-    var vertices = (0 ..< mesh.vertexCount).map {
+    // The working arrays live in mmap memory (MappedBuffer): at ~54M faces they total several GB, and freed through
+    // malloc they would stay resident in libmalloc's large cache after the run (AB-T-0756 follow-up 1).
+    let vertices = MappedBuffer<Vert>(count: mesh.vertexCount) {
         Vert(p: SIMD3(Double(mesh.vertices[$0 * 3]), Double(mesh.vertices[$0 * 3 + 1]), Double(mesh.vertices[$0 * 3 + 2])))
     }
-    var triangles = (0 ..< mesh.faceCount).map { Tri(v: (mesh.faces[$0 * 3], mesh.faces[$0 * 3 + 1], mesh.faces[$0 * 3 + 2])) }
-    var refs: [Ref] = []
+    let triangles = MappedBuffer<Tri>(count: mesh.faceCount) {
+        Tri(v: (mesh.faces[$0 * 3], mesh.faces[$0 * 3 + 1], mesh.faces[$0 * 3 + 2]))
+    }
+    let refs = MappedBuffer<Ref>(capacity: mesh.faceCount * 3)
 
     func calculateError(_ id1: Int, _ id2: Int, _ pResult: inout SIMD3<Double>) -> Double {
         let q = vertices[id1].q + vertices[id2].q
@@ -155,10 +159,10 @@ public func simplifyMesh(_ mesh: TriangleMesh, targetCount: Int, options o: Simp
             triangles.removeLast(triangles.count - dst)
         }
         for i in 0 ..< vertices.count { vertices[i].tstart = 0; vertices[i].tcount = 0 }
-        for t in triangles { for j in 0 ..< 3 { vertices[t.vertex(j)].tcount += 1 } }
+        for i in 0 ..< triangles.count { let t = triangles[i]; for j in 0 ..< 3 { vertices[t.vertex(j)].tcount += 1 } }
         var tstart: Int32 = 0
         for i in 0 ..< vertices.count { vertices[i].tstart = tstart; tstart += vertices[i].tcount; vertices[i].tcount = 0 }
-        refs = [Ref](repeating: Ref(tid: 0, tvertex: 0), count: triangles.count * 3)
+        refs.refill(count: triangles.count * 3, repeating: Ref(tid: 0, tvertex: 0))
         for i in 0 ..< triangles.count {
             for j in 0 ..< 3 {
                 let vi = triangles[i].vertex(j)
@@ -259,7 +263,8 @@ public func simplifyMesh(_ mesh: TriangleMesh, targetCount: Int, options o: Simp
         dst += 1
     }
     var faces = [Int32](repeating: 0, count: triangles.count * 3)
-    for (i, t) in triangles.enumerated() {
+    for i in 0 ..< triangles.count {
+        let t = triangles[i]
         for j in 0 ..< 3 { faces[i * 3 + j] = vertices[t.vertex(j)].tstart }
     }
     var verts = [Float](repeating: 0, count: dst * 3)
