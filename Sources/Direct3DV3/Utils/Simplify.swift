@@ -89,6 +89,7 @@ public func simplifyMesh(_ mesh: TriangleMesh, targetCount: Int, options o: Simp
         Tri(v: (mesh.faces[$0 * 3], mesh.faces[$0 * 3 + 1], mesh.faces[$0 * 3 + 2]))
     }
     let refs = MappedBuffer<Ref>(capacity: mesh.faceCount * 3)
+    D3DMemory.footprintTrace("simplify: arrays built")
 
     func calculateError(_ id1: Int, _ id2: Int, _ pResult: inout SIMD3<Double>) -> Double {
         let q = vertices[id1].q + vertices[id2].q
@@ -271,6 +272,7 @@ public func simplifyMesh(_ mesh: TriangleMesh, targetCount: Int, options o: Simp
     for i in 0 ..< dst {
         verts[i * 3] = Float(vertices[i].p.x); verts[i * 3 + 1] = Float(vertices[i].p.y); verts[i * 3 + 2] = Float(vertices[i].p.z)
     }
+    D3DMemory.footprintTrace("simplify: result built")
     return TriangleMesh(vertices: verts, faces: faces)
 }
 

@@ -163,6 +163,25 @@ case "forward", "sample":
         compare("final latents", latents, golden("\(s)_final")["latents"]!)
     }
 
+case "replay":
+    // Diagnostics (AB-T-0756): the CPU tail of a run (marching cubes, hole fill, export) from a D3D_DUMP_MC file.
+    let inPath = arg("mc-in", "")
+    guard !inPath.isEmpty else { fatalError("--mc-in <mc_in_N.safetensors> required") }
+    let (arrays, meta) = try loadArraysAndMetadata(url: URL(fileURLWithPath: inPath))
+    let sdfIn = arrays["sdf"]!.asType(.float32).asArray(Float.self)
+    let coordsIn = arrays["coords"]!.asType(.int32).asArray(Int32.self)
+    D3DMemory.footprintTrace("replay: input loaded")
+    var tr = Date()
+    let mcMesh = try sparseMCInfer(latentSDF: sdfIn, latentIndex: coordsIn, voxelSize: Int(meta["stage"]!)!,
+                                   patchSize: Int(meta["patch_size"]!)!, mcThreshold: Float(meta["mc_threshold"]!)!)
+    log(String(format: "replay MC+fill %.1f s: %d vertices, %d faces", Date().timeIntervalSince(tr), mcMesh.vertexCount, mcMesh.faceCount))
+    tr = Date()
+    let exported = exportMesh(mcMesh)
+    D3DMemory.footprintTrace("replay: exported")
+    log(String(format: "replay export %.1f s: %d vertices, %d faces", Date().timeIntervalSince(tr), exported.vertexCount, exported.faceCount))
+    let replayOut = arg("out", "")
+    if !replayOut.isEmpty { try writeGLB(exported, to: URL(fileURLWithPath: replayOut)) }
+
 case "mesh":
     // CPU geometry against the goldens, each step fed the golden input of that step.
     func i32(_ a: MLXArray) -> [Int32] { a.asType(.int32).asArray(Int32.self) }

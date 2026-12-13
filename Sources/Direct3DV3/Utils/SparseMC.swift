@@ -107,6 +107,8 @@ public func sparseMCInfer(latentSDF: [Float], latentIndex: [Int32], voxelSize: I
                           mcThreshold: Float) throws -> TriangleMesh {
     var mesh = try sparseMarchingCubes(latentSDF: latentSDF, latentIndex: latentIndex, voxelSize: voxelSize,
                                        patchSize: patchSize, mcThreshold: mcThreshold)
+    D3DMemory.footprintTrace("marching cubes")
     mesh.faces = fillHoles(vertices: mesh.vertices, faces: mesh.faces, maxEdgeLength: 0.30)
+    D3DMemory.footprintTrace("hole fill")
     return mesh
 }

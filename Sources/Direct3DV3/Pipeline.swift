@@ -83,7 +83,9 @@ public final class Direct3DV3Pipeline {
         }
         if options.isCancelled?() == true { throw CancellationError() }
         let t0 = Date()
+        D3DMemory.footprintTrace("before export")
         let out = exportMesh(mesh, targetFaces: options.targetFaces)
+        D3DMemory.footprintTrace("after export")
         progress?(options.resolution, String(format: "exported %d vertices, %d faces, %.0f s", out.vertexCount, out.faceCount, Date().timeIntervalSince(t0)))
         return out
     }
@@ -107,9 +109,17 @@ public final class Direct3DV3Pipeline {
         let sdf = try sampleX0(model: denoiser, latentsIndex: coords, cond: context, noise: noise, options: sampling,
                                isCancelled: options.isCancelled, progress: { i, total in progress?(stage, String(format: "step %d/%d  %.0f s", i, total, Date().timeIntervalSince(t0))) })
         if options.isCancelled?() == true { throw CancellationError() }
+        D3DMemory.footprintTrace("\(stage) sampled")
         let sdfHost = sdf.asType(.float32).asArray(Float.self)
         var index3 = [Int32](repeating: 0, count: n * 3)
         for i in 0 ..< n { for a in 0 ..< 3 { index3[i * 3 + a] = coordsFlat[i * 4 + 1 + a] } }
+        D3DMemory.footprintTrace("\(stage) sdf on host")
+        if let dir = ProcessInfo.processInfo.environment["D3D_DUMP_MC"] {   // diagnostics: CPU-only replay input
+            try save(arrays: ["sdf": MLXArray(sdfHost), "coords": MLXArray(index3, [n, 3])],
+                     metadata: ["stage": "\(stage)", "patch_size": "\(patchSize)",
+                                "mc_threshold": "\(options.mcThreshold ?? config.mc_threshold)"],
+                     url: URL(fileURLWithPath: dir).appending(path: "mc_in_\(stage).safetensors"))
+        }
         let mesh = try sparseMCInfer(latentSDF: sdfHost, latentIndex: index3, voxelSize: stage, patchSize: patchSize,
                                      mcThreshold: options.mcThreshold ?? config.mc_threshold)
         progress?(stage, String(format: "%d vertices, %d faces, %.0f s", mesh.vertexCount, mesh.faceCount, Date().timeIntervalSince(t0)))

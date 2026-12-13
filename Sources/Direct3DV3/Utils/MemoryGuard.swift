@@ -37,6 +37,20 @@ public enum D3DMemory {
         return result == 0 ? Int(info.ri_lifetime_max_phys_footprint) : 0
     }
 
+    /// Diagnostics (AB-T-0756): with D3D_FOOTPRINT=1, prints this process's phys_footprint and lifetime peak, so each
+    /// CPU step's share of the run peak and of what stays after the run can be read off the trace.
+    public static func footprintTrace(_ label: String) {
+        guard ProcessInfo.processInfo.environment["D3D_FOOTPRINT"] == "1" else { return }
+        var info = rusage_info_v4()
+        let r = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+        }
+        guard r == 0 else { return }
+        let gb = { (b: UInt64) in Double(b) / 1e9 }
+        FileHandle.standardError.write(String(format: "[footprint] %-28@ phys %.2f GB | peak %.2f GB\n", label as NSString,
+                                              gb(info.ri_phys_footprint), gb(info.ri_lifetime_max_phys_footprint)).data(using: .utf8)!)
+    }
+
     /// Call once, before any model is built. Refuses to start (exit 75) unless the machine has `capGB` plus a
     /// 16 GB margin available, bounds MLX's buffer cache, and starts the watchdog. Returns the available GB seen.
     @discardableResult
