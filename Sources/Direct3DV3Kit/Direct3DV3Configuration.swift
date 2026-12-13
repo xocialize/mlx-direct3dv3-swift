@@ -139,7 +139,7 @@ public struct Direct3DV3Configuration: PackageConfiguration, ModelStorable, Quan
     // MARK: Footprint (per lane)
 
     public var residentBytesHint: UInt64? { Direct3DV3Footprint.resident(chargedTier) }
-    public var peakActivationBytesHint: UInt64? { Direct3DV3Footprint.activation(chargedTier) }
+    public var peakActivationBytesHint: UInt64? { Direct3DV3Footprint.activation(chargedTier, maxTokens: maxTokens) }
 }
 
 /// The voxel-grid tiers: a tier runs every upstream stage up to its resolution (512 → 1024 → 1536).
@@ -167,27 +167,35 @@ public enum Direct3DV3Tier: Int, Sendable, CaseIterable {
     public var stages: [Int] { Direct3DV3Tier.allCases.map(\.rawValue).filter { $0 <= rawValue } }
 }
 
-/// Per-lane footprints, bf16 (the gated dtype).
+/// Per-lane footprints, bf16 (the gated dtype), measured through MLXServeEngine (phys_footprint, P4).
 ///
 /// Resident: DINOv3 ViT-H+/16 (0.84 B parameters, 1.7 GB in bf16) plus one 1.52 B-parameter denoiser per stage
-/// (3.0 GB each in bf16), kept resident by the lane. Activation: the sparse DiT's windows at `maxTokens`, the
-/// 3D marching-cubes mesh (25 M faces at 1024 before reduction) and the simplifier (8.2 GB at 25 M → 4 M faces).
-/// PRELIMINARY until the engine-driven phys_footprint run replaces them (see README, P4).
+/// (3.0 GB each in bf16), kept resident by the lane. Measured after prepare: 4.36 / 7.41 / 10.45 GB.
+///
+/// Activation: the same for every tier, because each stage is capped at `maxTokens` (180,000) and the stages run
+/// one after another. The peak is the denoiser's first CFG step at the cap: MLX peaked at 23.9 GB with 175,616
+/// tokens (resident included), while the CPU mesh stage stayed at 1.3 GB of heap. Measured at the ceiling, phys
+/// rose 25.16 GB above prepare (res512, a 40-shell guide mesh at 175,616 tokens), 25.73 GB (res1024, the same
+/// guide) and 25.97 GB (res1536, the TRELLIS.2 dress at 178,750 tokens at 1536). Declared 27 GB.
+///
+/// After evict, MLX active and cache return to 0, but Metal's heap keeps about 20 GB of pages mapped
+/// below MLX until the OS reclaims them or the process exits (AB-L-0081). The package holds nothing.
 public enum Direct3DV3Footprint {
     static let dino: UInt64 = 1_700_000_000
     static let denoiser: UInt64 = 3_050_000_000
     static let overhead: UInt64 = 1_000_000_000
+    static let ceilingActivation: UInt64 = 27_000_000_000
 
     public static func resident(_ tier: Direct3DV3Tier) -> UInt64 {
         dino + denoiser * UInt64(tier.stages.count) + overhead
     }
 
-    public static func activation(_ tier: Direct3DV3Tier) -> UInt64 {
-        switch tier {
-        case .res512: return 6_000_000_000
-        case .res1024: return 16_000_000_000
-        case .res1536: return 28_000_000_000
-        }
+    /// Phys above resident at the `maxTokens` ceiling; tier-independent (see above). Measured at the default
+    /// 180,000 tokens; a configuration that raises the cap scales it linearly (unmeasured), one that lowers it
+    /// keeps the measured figure.
+    public static func activation(_ tier: Direct3DV3Tier, maxTokens: Int = 180_000) -> UInt64 {
+        guard maxTokens > 180_000 else { return ceilingActivation }
+        return UInt64((Double(ceilingActivation) * Double(maxTokens) / 180_000).rounded(.up))
     }
 
     /// The manifest's footprint: the res1536 lane, so a host's largest-footprint fallback holds.

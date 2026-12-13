@@ -1,6 +1,7 @@
 # Third-party licences
 
-The Swift files in this package are ports of Direct3D-V3, so they keep its MIT terms. Its licence is in
+The files under `Sources/Direct3DV3` are ports of Direct3D-V3, so they keep its MIT terms. The rest (`Direct3DV3Kit`,
+the gates, `Tools/`) is Xocialize's, MIT (`LICENSE`). Its licence is in
 `LICENSE-Direct3D-V3` (Copyright (c) 2026 Direct3D-V3 contributors) and must ship with any build.
 
 | What | Licence | Where it enters |
@@ -10,6 +11,7 @@ The Swift files in this package are ports of Direct3D-V3, so they keep its MIT t
 | scikit-image `CASESCLASSIC` marching-cubes table | BSD-3-Clause | the data table in `Utils/MarchingCubesTable.swift` |
 | `Utils/MemoryGuard.swift` | MIT (Xocialize, from mlx-ultratex-swift) | vendored source |
 | mlx-swift | MIT (Apple / ml-explore) | package dependency |
+| mlx-engine-swift 0.87.0+ (MLXToolKit, MLXServeCore, MLXServeConformance) | MIT (Xocialize) | package dependency: `Direct3DV3Kit` and `d3d-engine-gate` |
 | Pillow (HPND), PyTorch (BSD-3-Clause) | — | `Utils/Image.swift` re-implements Pillow's 8-bit bilinear resample and torch's antialiased bicubic so that inputs match upstream's bytes. No code is copied from either. |
 
 ## Weights: not in this repository
