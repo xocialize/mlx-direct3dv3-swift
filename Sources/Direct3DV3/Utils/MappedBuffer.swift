@@ -30,7 +30,23 @@ final class MappedBuffer<Element> {
         self.count = count
     }
 
+    /// `count` copies of `value`.
+    convenience init(count: Int, repeating value: Element) {
+        self.init(capacity: count)
+        refill(count: count, repeating: value)
+    }
+
     deinit { munmap(base, mappedBytes) }
+
+    var isEmpty: Bool { count == 0 }
+    var last: Element? { count > 0 ? base[count - 1] : nil }
+
+    @inline(__always) func withUnsafeMutableBufferPointer<R>(_ body: (UnsafeMutableBufferPointer<Element>) throws -> R) rethrows -> R {
+        try body(UnsafeMutableBufferPointer(start: base, count: count))
+    }
+
+    /// A Swift array copy, for results that leave the package (TriangleMesh fields).
+    func toArray() -> [Element] { Array(UnsafeBufferPointer(start: base, count: count)) }
 
     // _read/_modify rather than unsafeAddress/unsafeMutableAddress: the addressors crash Swift 6.4.2's CopyPropagation
     // ("leaked owned value") when the buffer is captured by the simplifier's nested functions.

@@ -25,22 +25,27 @@ public func sparseMarchingCubes(latentSDF: [Float], latentIndex: [Int32], voxelS
     let n = latentIndex.count / 3
     guard n > 0 else { throw SparseMCError.empty }
     let p3 = ps * ps * ps
-    // keys + sdf for valid samples (each coord in [0, V - 1)).
-    var pairs: [(Int, Float)] = []
-    pairs.reserveCapacity(n * p3)
-    for t in 0 ..< n {
-        let ox = Int(latentIndex[t * 3]) * ps, oy = Int(latentIndex[t * 3 + 1]) * ps, oz = Int(latentIndex[t * 3 + 2]) * ps
-        for i in 0 ..< p3 {
-            let x = ox + i / (ps * ps), y = oy + (i / ps) % ps, z = oz + i % ps
-            if x < 0 || y < 0 || z < 0 || x >= V - 1 || y >= V - 1 || z >= V - 1 { continue }
-            pairs.append((x * V * V + y * V + z, latentSDF[t * p3 + i] - mcThreshold))
+    // The large temporaries (sorted samples, cube indices, edge keys, their ranks) live in mmap memory and are sorted
+    // with radixSortByKey: at the token cap they total ~9 GB, and freed through malloc they stayed resident in
+    // libmalloc's large cache after the run (AB-T-0756 follow-up 1). Same order and results as the Array version:
+    // the sorts are stable, and the ranks are positions in the ascending unique keys.
+    // keys + sdf for valid samples (each coord in [0, V - 1)), sorted by key.
+    let (keys, sdf): (MappedBuffer<Int>, MappedBuffer<Float>) = {
+        let samples = MappedBuffer<KeyedRecord>(capacity: n * p3)
+        for t in 0 ..< n {
+            let ox = Int(latentIndex[t * 3]) * ps, oy = Int(latentIndex[t * 3 + 1]) * ps, oz = Int(latentIndex[t * 3 + 2]) * ps
+            for i in 0 ..< p3 {
+                let x = ox + i / (ps * ps), y = oy + (i / ps) % ps, z = oz + i % ps
+                if x < 0 || y < 0 || z < 0 || x >= V - 1 || y >= V - 1 || z >= V - 1 { continue }
+                samples.append(KeyedRecord(key: UInt64(x * V * V + y * V + z),
+                                           value: UInt64((latentSDF[t * p3 + i] - mcThreshold).bitPattern)))
+            }
         }
-    }
-    guard !pairs.isEmpty else { throw SparseMCError.empty }
-    pairs.sort { $0.0 < $1.0 }
-    let keys = pairs.map(\.0)
-    let sdf = pairs.map(\.1)
-    pairs = []
+        radixSortByKey(samples)
+        return (MappedBuffer<Int>(count: samples.count) { Int(samples[$0].key) },
+                MappedBuffer<Float>(count: samples.count) { Float(bitPattern: UInt32(truncatingIfNeeded: samples[$0].value)) })
+    }()
+    guard !keys.isEmpty else { throw SparseMCError.empty }
     let count = keys.count
 
     @inline(__always) func find(_ key: Int) -> Int {          // searchsorted, clamped; caller checks equality
@@ -51,10 +56,10 @@ public func sparseMarchingCubes(latentSDF: [Float], latentIndex: [Int32], voxelS
 
     // surface_cells
     let offs = [0, 1, V + 1, V, V * V, V * V + 1, V * V + V + 1, V * V + V]
-    var cubes: [Int] = []           // [M * 8] sample indices
-    var cases: [Int] = []
+    let cubes = MappedBuffer<Int>(capacity: count * 8)    // [M * 8] sample indices (reserved, touched as filled)
+    let cases = MappedBuffer<Int>(capacity: count)
+    var idx = [Int](repeating: 0, count: 8)
     for a in 0 ..< count {
-        var idx = [Int](repeating: 0, count: 8)
         var all = true, c = 0
         for j in 0 ..< 8 {
             let nb = keys[a] + offs[j]
@@ -64,32 +69,38 @@ public func sparseMarchingCubes(latentSDF: [Float], latentIndex: [Int32], voxelS
             if sdf[ix] < 0 { c |= 1 << j }
         }
         if c != 0 && c != 255 && all {
-            cubes.append(contentsOf: idx)
+            for j in 0 ..< 8 { cubes.append(idx[j]) }
             cases.append(c)
         }
     }
     guard !cases.isEmpty else { throw SparseMCError.noSurface }
 
-    // get_mesh
-    var pairKeys: [Int] = []
-    pairKeys.reserveCapacity(cases.count * 6)
-    for (m, c) in cases.enumerated() {
-        let row = CASESCLASSIC[c]
-        for slot in 0 ..< 16 where row[slot] >= 0 {
-            let e = mcEdges[Int(row[slot])]
-            let s0 = cubes[m * 8 + e.0], s1 = cubes[m * 8 + e.1]
-            pairKeys.append(min(s0, s1) * count + max(s0, s1))
+    // get_mesh: one undirected sample pair per triangle corner, ranked among the ascending unique pairs.
+    let (unique, faces): (MappedBuffer<Int>, [Int32]) = {
+        let corners = MappedBuffer<KeyedRecord>(capacity: cases.count * 15)
+        for m in 0 ..< cases.count {
+            let row = CASESCLASSIC[cases[m]]
+            for slot in 0 ..< 16 where row[slot] >= 0 {
+                let e = mcEdges[Int(row[slot])]
+                let s0 = cubes[m * 8 + e.0], s1 = cubes[m * 8 + e.1]
+                corners.append(KeyedRecord(key: UInt64(min(s0, s1) * count + max(s0, s1)), value: UInt64(corners.count)))
+            }
         }
-    }
-    let unique = Array(Set(pairKeys)).sorted()
-    var rank: [Int: Int32] = [:]
-    rank.reserveCapacity(unique.count)
-    for (i, k) in unique.enumerated() { rank[k] = Int32(i) }
-    let faces = pairKeys.map { rank[$0]! }
+        radixSortByKey(corners)
+        let unique = MappedBuffer<Int>(capacity: corners.count)
+        var faces = [Int32](repeating: 0, count: corners.count)
+        for j in 0 ..< corners.count {
+            let r = corners[j]
+            if unique.last != Int(r.key) { unique.append(Int(r.key)) }
+            faces[Int(r.value)] = Int32(unique.count - 1)
+        }
+        return (unique, faces)
+    }()
 
     var vertices = [Float](repeating: 0, count: unique.count * 3)
     let denom = Float(V - 1)
-    for (i, k) in unique.enumerated() {
+    for i in 0 ..< unique.count {
+        let k = unique[i]
         let a = k / count, b = k % count
         let t = sdf[a] / (sdf[a] - sdf[b])
         let ka = keys[a], kb = keys[b]

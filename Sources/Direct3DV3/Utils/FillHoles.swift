@@ -10,25 +10,33 @@
 
 import Foundation
 
+// The edge arrays (three per face, ~160M at the token cap) live in mmap memory and are sorted with radixSortByKey:
+// freed through malloc they stayed resident in libmalloc's large cache after the run (AB-T-0756 follow-up 1).
+// The sort is stable, so (key, edge) records in edge order come out in (key, edge) order, as before.
 private struct EdgeGroups {
-    var edges: [(Int32, Int32)]       // directed, side-major
-    var unique: [Int]                 // sorted undirected keys
-    var counts: [Int]
-    var first: [Int]
+    var edges: MappedBuffer<(Int32, Int32)>   // directed, side-major
+    var unique: MappedBuffer<Int>             // sorted undirected keys
+    var counts: MappedBuffer<Int>
+    var first: MappedBuffer<Int>
 }
 
 private func groupEdges(_ faces: [Int32], _ nv: Int) -> EdgeGroups {
     let f = faces.count / 3
-    var edges = [(Int32, Int32)](repeating: (0, 0), count: 3 * f)
+    let edges = MappedBuffer<(Int32, Int32)>(count: 3 * f, repeating: (0, 0))
     for i in 0 ..< f {
         let a = faces[i * 3], b = faces[i * 3 + 1], c = faces[i * 3 + 2]
         edges[i] = (a, b); edges[f + i] = (b, c); edges[2 * f + i] = (c, a)
     }
-    let keyed = edges.enumerated().map { (e, uv) in (min(Int(uv.0), Int(uv.1)) * nv + max(Int(uv.0), Int(uv.1)), e) }
-    let sorted = keyed.sorted { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
-    var unique: [Int] = [], counts: [Int] = [], first: [Int] = []
-    for (k, e) in sorted {
-        if unique.last == k { counts[counts.count - 1] += 1 } else { unique.append(k); counts.append(1); first.append(e) }
+    let keyed = MappedBuffer<KeyedRecord>(count: 3 * f) { e in
+        let uv = edges[e]
+        return KeyedRecord(key: UInt64(min(Int(uv.0), Int(uv.1)) * nv + max(Int(uv.0), Int(uv.1))), value: UInt64(e))
+    }
+    radixSortByKey(keyed)
+    let unique = MappedBuffer<Int>(capacity: 3 * f), counts = MappedBuffer<Int>(capacity: 3 * f)
+    let first = MappedBuffer<Int>(capacity: 3 * f)
+    for j in 0 ..< keyed.count {
+        let k = Int(keyed[j].key)
+        if unique.last == k { counts[counts.count - 1] += 1 } else { unique.append(k); counts.append(1); first.append(Int(keyed[j].value)) }
     }
     return EdgeGroups(edges: edges, unique: unique, counts: counts, first: first)
 }
@@ -41,29 +49,34 @@ public func fillHoles(vertices: [Float], faces facesIn: [Int32], maxEdgeLength: 
     var g = groupEdges(faces, nv)
     var f = faces.count / 3
     var boundaryFaceCount: [Int: Int] = [:]
-    for (i, c) in g.counts.enumerated() where c == 1 { boundaryFaceCount[g.first[i] % f, default: 0] += 1 }
-    var keep = [Bool](repeating: true, count: f)
+    for i in 0 ..< g.counts.count where g.counts[i] == 1 { boundaryFaceCount[g.first[i] % f, default: 0] += 1 }
+    let keep = MappedBuffer<Bool>(count: f, repeating: true)
     for (face, number) in boundaryFaceCount where number == 2 { keep[face] = false }
-    for (i, c) in g.counts.enumerated() where c > 2 { keep[g.first[i] % f] = false }
-    if keep.contains(false) {
+    for i in 0 ..< g.counts.count where g.counts[i] > 2 { keep[g.first[i] % f] = false }
+    var dropped = false
+    for i in 0 ..< f where !keep[i] { dropped = true; break }
+    if dropped {
         var kept: [Int32] = []
         kept.reserveCapacity(faces.count)
-        for i in 0 ..< f where keep[i] { kept += [faces[i * 3], faces[i * 3 + 1], faces[i * 3 + 2]] }
+        for i in 0 ..< f where keep[i] { kept.append(faces[i * 3]); kept.append(faces[i * 3 + 1]); kept.append(faces[i * 3 + 2]) }
         faces = kept
         if faces.isEmpty { return faces }
         g = groupEdges(faces, nv)
         f = faces.count / 3
     }
-    let boundary = g.first.enumerated().filter { g.counts[$0.offset] == 1 }.map(\.element)
+    var boundary: [Int] = []
+    for i in 0 ..< g.counts.count where g.counts[i] == 1 { boundary.append(g.first[i]) }
     if boundary.isEmpty { return faces }
     var perFace: [Int: Int] = [:]
     for e in boundary { perFace[e % f, default: 0] += 1 }
     let boundaryEdges = boundary.filter { perFace[$0 % f]! < 3 }.map { (g.edges[$0].1, g.edges[$0].0) }
     if boundaryEdges.isEmpty { return faces }
-    let edgeKeys = g.unique.map { k -> Int64 in
+    // Already ascending: min * nv + max and (min << 32) | max order (min, max) the same way, since max < nv.
+    let edgeKeys = MappedBuffer<Int64>(count: g.unique.count) { i -> Int64 in
+        let k = g.unique[i]
         let u = Int32(k / nv), v = Int32(k % nv)
         return (Int64(min(u, v)) << 32) | Int64(max(u, v))
-    }.sorted()
+    }
     let loops = buildBoundaryLoops(boundaryEdges)
     if loops.isEmpty { return faces }
     let filled = triangulateLoops(loops, vertices: vertices, edgeKeys: edgeKeys, maxEdgeLength: maxEdgeLength ?? .infinity)
@@ -115,7 +128,8 @@ func buildBoundaryLoops(_ boundaryEdges: [(Int32, Int32)]) -> [[Int32]] {
     return loops
 }
 
-private func triangulateLoops(_ loops: [[Int32]], vertices: [Float], edgeKeys: [Int64], maxEdgeLength: Double) -> [Int32] {
+private func triangulateLoops(_ loops: [[Int32]], vertices: [Float], edgeKeys: MappedBuffer<Int64>,
+                              maxEdgeLength: Double) -> [Int32] {
     let limited = maxEdgeLength.isFinite
     let limitSq = maxEdgeLength * maxEdgeLength
     func p(_ i: Int32) -> SIMD3<Float> {
