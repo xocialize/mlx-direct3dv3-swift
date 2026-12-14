@@ -1,6 +1,12 @@
 """Garment folders -> TRELLIS.2 data_toolkit layout, ready for the geometry stages and LoRA training.
 
     python trellis2_dataset.py GARMENTS_DIR OUT_DIR --avatars LIST.json [--holdout 0.12] [--seed 0] [--dup 0.015]
+    python trellis2_dataset.py GARMENTS_DIR OUT_DIR --avatars LIST.json --plan PLAN.json
+
+With --plan (garment_census.py plan), the garments, their groups and the split come from the plan, and no
+sample.json is needed: the plan was filtered with the census's cheap stand-ins for the pilot filter (silhouette IoU
+>= 0.9, and 1024-stage patches >= 3300, which reproduces tokens >= 5000 on the pilot's 94 exactly). GARMENTS_DIR then
+needs, per planned garment, the folder name with garment.npz and cond/ (subdivided, framed on the cut box).
 
 GARMENTS_DIR holds the folders vroid_garments_blender.py wrote (with --views 16) and garment_samples.py built.
 OUT_DIR gets what TRELLIS.2's data_toolkit would have produced up to its mesh and render stages, so the remaining
@@ -140,7 +146,15 @@ def main():
     dup = float(a[a.index('--dup') + 1]) if '--dup' in a else 0.015
 
     rows = []
-    for d in sorted(p for p in groot.iterdir() if (p / 'sample.json').exists()):
+    plan = json.loads(Path(a[a.index('--plan') + 1]).read_text()) if '--plan' in a else None
+    planned = [] if plan is None else plan['train'] + plan['heldout']
+    for x in planned:
+        d = groot / x['name']
+        if not (d / 'cond' / 'transforms.json').exists():
+            sys.exit(f'{d.name}: no condition views (run vroid_garments_blender.py with --views 16)')
+        avatar, kind = d.name.rsplit('_', 1)
+        rows.append(dict(name=d.name, dir=d, sha256=sha_of(d.name), avatar=avatar, kind=kind, group=x['group']))
+    for d in ([] if plan else sorted(p for p in groot.iterdir() if (p / 'sample.json').exists())):
         info = json.loads((d / 'sample.json').read_text())
         if not passes(info):
             continue
@@ -150,9 +164,10 @@ def main():
         rows.append(dict(name=d.name, dir=d, sha256=sha_of(d.name), avatar=avatar, kind=kind))
 
     all_avatars = sorted({r['avatar'] for r in rows})
-    gids, D = groups_of(rows, dup)
-    for r, g in zip(rows, gids):
-        r['group'] = g
+    if plan is None:
+        gids, D = groups_of(rows, dup)
+        for r, g in zip(rows, gids):
+            r['group'] = g
     members = {}
     for r in rows:
         members.setdefault(r['group'], []).append(r['name'])
@@ -165,7 +180,7 @@ def main():
     quota = {k: max(1, round(frac * v)) for k, v in quota.items()}
     taken = {k: 0 for k in quota}
     held_names = set()
-    for k in keys:                                     # whole groups, each kind up to its share
+    for k in ([] if plan else keys):                   # whole groups, each kind up to its share
         need = {}
         for n in members[k]:
             need[kind_of[n]] = need.get(kind_of[n], 0) + 1
@@ -173,6 +188,8 @@ def main():
             held_names.update(members[k])
             for c, v in need.items():
                 taken[c] += v
+    if plan:
+        held_names = {x['name'] for x in plan['heldout']}
 
     for sub in ('mesh_dumps', 'renders_cond', 'holdout_gt'):
         (out / sub).mkdir(parents=True, exist_ok=True)
@@ -216,8 +233,14 @@ def main():
     (out / 'holdout.txt').write_text('\n'.join(sorted(held)) + '\n')
     near = []                                          # how novel each held-out garment is
     train_idx = [j for j, r in enumerate(rows) if r['name'] not in held_names]
+    pnear = {x['name']: x for x in plan['heldout']} if plan else {}
     for i, r in enumerate(rows):
-        if r['name'] in held_names:
+        if r['name'] in pnear:
+            x = pnear[r['name']]
+            near.append(dict(sha256=r['sha256'], file_identifier=r['name'], kind=r['kind'],
+                             nearest_train_sha256=sha_of(x['nearest_train']), nearest_train=x['nearest_train'],
+                             chamfer=x['chamfer']))
+        elif r['name'] in held_names:
             j = min(train_idx, key=lambda j: D[i, j])
             near.append(dict(sha256=r['sha256'], file_identifier=r['name'], kind=r['kind'],
                              nearest_train_sha256=rows[j]['sha256'], nearest_train=rows[j]['name'],
@@ -227,7 +250,22 @@ def main():
     kinds = {}
     for m in meta:
         kinds[m['kind']] = kinds.get(m['kind'], 0) + 1
-    (out / 'README.md').write_text(CARD.format(n=len(meta), avatars=len(all_avatars), held=len(held),
+    card = CARD
+    if plan:
+        n_old = sum(1 for x in plan['heldout'] if x.get('old'))
+        card = card.replace(
+            "whole groups of template near-copies (Chamfer < {dup}), up to {frac:.0%} of each kind, seed {seed}; "
+            "{groups} groups in all",
+            f"the {n_old} of the first release plus {len(plan['heldout']) - n_old} from shape groups it did not have, "
+            f"one per group; whole held-out groups and anything within Chamfer {plan['leak']} of a held-out garment "
+            f"are kept out of training; training takes at most {plan['cap']} garments per shape group; "
+            "{groups} groups in all")
+        card = card.replace("`garment_samples.py build` and `cutmesh`, then `trellis2_dataset.py`. The garment filter "
+                            "(1024-stage tokens >= 5000,\nsilhouette IoU >= 0.9) is the pilot's (AB-R-1280).",
+                            "`garment_samples.py cutmesh`, `garment_census.py measure/group/plan`, then "
+                            "`trellis2_dataset.py --plan`. The\ngarment filter is the census's stand-in for the "
+                            "pilot's (AB-R-1280): silhouette IoU >= 0.9 and 1024-stage patches >= 3300.")
+    (out / 'README.md').write_text(card.format(n=len(meta), avatars=len(all_avatars), held=len(held),
                                                  groups=len(members), kinds=', '.join(f'{v} {k}' for k, v in kinds.items()),
                                                  dup=dup, frac=frac, seed=seed))
     sizes = sorted((len(v) for v in members.values()), reverse=True)

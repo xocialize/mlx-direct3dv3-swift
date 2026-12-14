@@ -5,7 +5,7 @@ Run headless with the VRM Add-on for Blender installed as a user extension (so n
     Blender -b -noaudio --python-exit-code 1 -P vroid_garments_blender.py -- LIST.json OUT_DIR [--res 1024] [--subdivide N]
         [--views N]
 
-LIST.json is a list of {"id": ..., "vrm": path}. For each garment it writes OUT_DIR/<id>_<category>/:
+LIST.json is a list of {"id": ..., "vrm": path}, optionally with "only": [categories] to export just those garments. For each garment it writes OUT_DIR/<id>_<category>/:
 
 - render.png       RGBA render from the front (EEVEE, MToon as imported, no outline), transparent background
 - render.exr       the same render as multilayer OpenEXR (Combined + world-space Normal pass), for the normal map
@@ -301,6 +301,8 @@ def process(item, out_root, res, subdiv=0, views=0):
     done = []
     for o in meshes:
         for cat, pat in CATEGORIES.items():
+            if 'only' in item and cat not in item['only']:
+                continue
             idx = [i for i, s in enumerate(o.material_slots) if s.material and re.search(pat, s.material.name)]
             if not idx:
                 continue
